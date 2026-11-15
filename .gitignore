@@ -1,0 +1,11 @@
+# never commit: local Bot API server data (directory names contain the bot token), venv, logs
+telegram-bot-api-server/
+.venv/
+__pycache__/
+*.log
+*.pid
+*.bak-*
+batches.json
+access*.json
+data/
+bin/
