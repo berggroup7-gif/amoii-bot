@@ -1,0 +1,24 @@
+name: docker-build
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t amoii:ci .
+      - name: Smoke test inside image
+        run: |
+          docker run --rm --entrypoint bash amoii:ci -c '
+            set -e
+            /opt/tgapi/lib/ld-musl-x86_64.so.1 --library-path /opt/tgapi/lib:/opt/tgapi/usrlib /opt/tgapi/telegram-bot-api --help | head -3
+            ffmpeg -hide_banner -encoders 2>/dev/null | grep -E "libopus|libx264"
+            7zz | head -2; unrar | head -2 || true
+            cd /app && for t in test_voice.py test_videonote.py test_voice_handler.py test_extract.py test_access.py; do echo "== $t"; python $t; done
+            ( /opt/tgapi/lib/ld-musl-x86_64.so.1 --library-path /opt/tgapi/lib:/opt/tgapi/usrlib /opt/tgapi/telegram-bot-api --local --api-id=1 --api-hash=00000000000000000000000000000000 --http-port=8081 --dir=/tmp/d --temp-dir=/tmp/t & ) ; sleep 3
+            curl -s -o /dev/null -w "local api http %{http_code}\n" http://127.0.0.1:8081/
+          '
