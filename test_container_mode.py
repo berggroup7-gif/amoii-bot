@@ -47,6 +47,19 @@ class T(unittest.TestCase):
                 self.assertIn("batches", await r.json())
         asyncio.run(run())
 
+    def test_session_export_roundtrip(self):
+        import base64, io, tarfile
+        d = Path(tempfile.mkdtemp()); tok = "123:abc"
+        (d / tok / "documents").mkdir(parents=True)
+        (d / tok / "td.binlog").write_bytes(b"session")
+        (d / tok / "documents" / "big.bin").write_bytes(b"x" * 10)
+        (d / "tqueue.binlog").write_bytes(b"q")
+        os.environ["TELEGRAM_BOT_API_DATA_DIR"] = str(d); os.environ["TELEGRAM_EXTRACT_BOT_TOKEN"] = tok
+        b = bot.export_session(final=False)
+        names = tarfile.open(fileobj=io.BytesIO(base64.b64decode(b))).getnames()
+        self.assertEqual(sorted(names), ["BOTDIR/td.binlog", "tqueue.binlog"])
+        self.assertNotIn(tok, "".join(names))
+
 
 if __name__ == "__main__":
     unittest.main()

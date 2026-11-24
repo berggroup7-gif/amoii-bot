@@ -1304,6 +1304,33 @@ def is_busy() -> dict:
     return {"busy": bool(jobs or batches), "jobs": jobs, "batches": batches}
 
 
+def export_session(final: bool = False) -> Optional[str]:
+    """tar.gz (base64) of the local Bot API session (td.binlog etc.), token dir renamed to BOTDIR.
+    final=True stops telegram-bot-api first so the binlog is consistent."""
+    import base64, io, signal as _sig, subprocess, tarfile, time
+    data = Path(os.environ.get("TELEGRAM_BOT_API_DATA_DIR", "/tmp/tgapi-data"))
+    token = os.environ.get("TELEGRAM_EXTRACT_BOT_TOKEN", "").strip()
+    bdir = data / token
+    if not token or not bdir.is_dir():
+        return None
+    if final:
+        Path("/tmp/tgapi.stop").touch()
+        subprocess.run(["pkill", "-TERM", "-f", "telegram-bot-api --local"], check=False)
+        for _ in range(30):
+            if subprocess.run(["pgrep", "-f", "telegram-bot-api --local"], capture_output=True).returncode != 0:
+                break
+            time.sleep(0.5)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name in ("tqueue.binlog", "webhooks_db.binlog"):
+            if (data / name).is_file():
+                tf.add(data / name, arcname=name)
+        for f in bdir.iterdir():
+            if f.is_file() and f.name.endswith(".binlog"):
+                tf.add(f, arcname=f"BOTDIR/{f.name}")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
 def export_state() -> dict:
     try:
         acc = json.loads(access.ACCESS_FILE.read_text(encoding="utf-8"))
@@ -1340,12 +1367,20 @@ async def _serve_container(app: Application, port: int) -> None:
             return web.json_response({"ok": False}, status=403)
         return web.json_response(export_state())
 
+    async def session_h(req):
+        if not _authed(req):
+            return web.json_response({"ok": False}, status=403)
+        final = req.query.get("final") == "1"
+        sess = await asyncio.to_thread(export_session, final)
+        return web.json_response({"ok": bool(sess), "session": sess})
+
     async def health_h(req):
         return web.json_response({"ok": True})
 
     web_app = web.Application(client_max_size=4 * 1024 * 1024)
     web_app.add_routes([web.post("/update", update_h), web.get("/busy", busy_h),
-                        web.get("/state", state_h), web.get("/health", health_h)])
+                        web.get("/state", state_h), web.get("/health", health_h),
+                        web.post("/session", session_h)])
     runner = web.AppRunner(web_app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", port).start()

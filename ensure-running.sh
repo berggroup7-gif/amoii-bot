@@ -4,6 +4,7 @@ ROOT=/workspace/telegram-extract-bot
 exec 9>/tmp/amoii-ensure.lock
 flock -n 9 || exit 0
 cd "$ROOT" || exit 0
+[[ -f AUTOSTART_DISABLED && -z "${AMOII_FORCE:-}" ]] && exit 0  # moved to Cloudflare; AMOII_FORCE=1 to revert
 if [[ -f bot.pid ]] && kill -0 "$(cat bot.pid 2>/dev/null)" 2>/dev/null; then exit 0; fi
 [[ -s /workspace/.tg_token_amoii ]] || exit 0
 if [[ ! -x .venv/bin/python ]]; then

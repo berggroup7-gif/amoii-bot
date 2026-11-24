@@ -5,7 +5,7 @@ FROM python:3.12-slim-bookworm
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 DEBIAN_FRONTEND=noninteractive
 RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
  && apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg 7zip unrar curl ca-certificates tini \
+ && apt-get install -y --no-install-recommends ffmpeg 7zip unrar curl ca-certificates tini procps \
  && rm -rf /var/lib/apt/lists/*
 # telegram-bot-api is a musl (Alpine) binary: ship it with its own musl loader + libs
 COPY --from=tgapi /usr/local/bin/telegram-bot-api /opt/tgapi/telegram-bot-api
