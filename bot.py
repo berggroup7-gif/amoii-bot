@@ -36,6 +36,8 @@ import httpx
 import access
 import media as mediamod
 import tlink
+import voice as voicemod
+import videonote as vnmod
 from extract import (
     DiskFull,
     ExtractError,
@@ -150,6 +152,9 @@ def _help_text() -> str:
 /start — mula
 /help — bantuan ini
 /izin — urus senarai pengguna (pemilik sahaja)
+
+*Voice note:* hantar fail audio (MP3, M4A, WAV, OGG…) dan saya hantar balik sebagai voice note Telegram.
+*Video bulat:* hantar video, saya tukar jadi video bulat (60 s pertama). Caption *semua* = pecah setiap 60 s (maks 20). Caption *asal* = jangan tukar.
 """
 
 
@@ -271,6 +276,12 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     fmt = detect_format(filename)
+    if not fmt and voicemod.is_audio(filename, doc.mime_type):
+        await _handle_audio_to_voice(update, context, doc.file_id, filename, file_size)
+        return
+    if not fmt and vnmod.is_video(filename, doc.mime_type):
+        await _handle_video_to_note(update, context, doc.file_id, filename, file_size, msg.caption)
+        return
     if not fmt:
         await msg.reply_text(
             "❌ Format tidak dikenali. Hantar ZIP, RAR, 7z, TAR, TAR.GZ/TGZ, "
@@ -345,6 +356,155 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         password=password,
         user_id=user.id,
     )
+
+
+
+# ---------- audio -> voice note ----------
+async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg or not msg.audio:
+        return
+    a = msg.audio
+    await _handle_audio_to_voice(update, context, a.file_id, a.file_name or "audio.mp3", a.file_size or 0)
+
+
+async def _handle_audio_to_voice(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                                 file_id: str, filename: str, file_size: int) -> None:
+    msg = update.message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+    await asyncio.to_thread(_sweep_stale)
+    dl_limit = max_download_bytes()
+    if dl_limit and file_size and file_size > dl_limit:
+        await msg.reply_text(f"❌ Fail audio terlalu besar ({_fmt_size(file_size)}). Had: {_fmt_size(dl_limit)}.")
+        return
+    if not voicemod.ffmpeg_available():
+        await msg.reply_text("❌ Penukar audio (ffmpeg) tiada pada pelayan.")
+        return
+    free = free_disk_bytes(Path(tempfile.gettempdir()))
+    if free < max(file_size, 1) * 2 + 256 * 1024 * 1024:
+        await msg.reply_text(f"❌ Ruang cakera tidak mencukupi (tersedia {_fmt_size(free)}).")
+        return
+    status = await msg.reply_text("🎙️ Menukar audio kepada voice note…")
+    work_dir = Path(tempfile.mkdtemp(prefix="tgvoice_"))
+    src = work_dir / ("in" + (Path(filename).suffix.lower() or ".bin"))
+    try:
+        async def _dl():
+            tg_file = await context.bot.get_file(file_id)
+            if using_local_api() and tg_file.file_path and os.path.isabs(tg_file.file_path):
+                _move_local_file(tg_file.file_path, src)
+            else:
+                await tg_file.download_to_drive(custom_path=str(src))
+        await _send_with_retry(_dl, label=f"download:{filename}")
+        parts = await asyncio.to_thread(voicemod.convert, src, work_dir / "out")
+        with contextlib.suppress(OSError):
+            src.unlink()
+        n = len(parts)
+        for i, part in enumerate(parts, 1):
+            cap = (f"🎙️ {filename}" + (f" ({i}/{n})" if n > 1 else ""))[:1024]
+            dur = await asyncio.to_thread(voicemod.probe_duration, part)
+
+            async def _do(part=part, cap=cap, dur=dur):
+                with contextlib.suppress(TelegramError):
+                    await context.bot.send_chat_action(chat.id, ChatAction.RECORD_VOICE)
+                with open(part, "rb") as fh:
+                    kw = {"duration": dur} if dur else {}
+                    await context.bot.send_voice(chat_id=chat.id, voice=InputFile(fh, filename=part.name),
+                                                 caption=cap, **kw, **_timeouts())
+            await _send_with_retry(_do, label=f"send_voice:{part.name}")
+        with contextlib.suppress(TelegramError):
+            await status.edit_text(f"✅ Siap: {n} voice note dihantar." if n > 1 else "✅ Voice note dihantar.")
+    except voicemod.VoiceError as exc:
+        with contextlib.suppress(TelegramError):
+            await status.edit_text(f"❌ Gagal tukar audio: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("voice conversion failed")
+        with contextlib.suppress(TelegramError):
+            await status.edit_text(f"❌ Gagal hantar voice note: {exc}")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+
+# ---------- video -> round video note ----------
+async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    if not msg or not msg.video:
+        return
+    v = msg.video
+    await _handle_video_to_note(update, context, v.file_id, v.file_name or "video.mp4", v.file_size or 0, msg.caption)
+
+
+async def _handle_video_to_note(update: Update, context: ContextTypes.DEFAULT_TYPE, file_id: str,
+                                filename: str, file_size: int, caption: Optional[str]) -> None:
+    msg = update.message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+    mode = vnmod.caption_mode(caption)
+    if mode == "skip":
+        await msg.reply_text("👌 Video dibiarkan seperti asal (tidak ditukar).")
+        return
+    await asyncio.to_thread(_sweep_stale)
+    dl_limit = max_download_bytes()
+    if dl_limit and file_size and file_size > dl_limit:
+        await msg.reply_text(f"❌ Video terlalu besar ({_fmt_size(file_size)}). Had: {_fmt_size(dl_limit)}.")
+        return
+    if not voicemod.ffmpeg_available():
+        await msg.reply_text("❌ Penukar video (ffmpeg) tiada pada pelayan.")
+        return
+    free = free_disk_bytes(Path(tempfile.gettempdir()))
+    if free < max(file_size, 1) + 256 * 1024 * 1024:
+        await msg.reply_text(f"❌ Ruang cakera tidak mencukupi (tersedia {_fmt_size(free)}).")
+        return
+    status = await msg.reply_text("⭕ Menukar video kepada video bulat…")
+    work_dir = Path(tempfile.mkdtemp(prefix="tgvoice_"))
+    src = work_dir / ("in" + (Path(filename).suffix.lower() or ".mp4"))
+    try:
+        async def _dl():
+            tg_file = await context.bot.get_file(file_id)
+            if using_local_api() and tg_file.file_path and os.path.isabs(tg_file.file_path):
+                _move_local_file(tg_file.file_path, src)
+            else:
+                await tg_file.download_to_drive(custom_path=str(src))
+        await _send_with_retry(_dl, label=f"download:{filename}")
+        parts, dur = await asyncio.to_thread(vnmod.convert, src, work_dir / "out", mode)
+        with contextlib.suppress(OSError):
+            src.unlink()
+        for part in parts:
+            pdur = await asyncio.to_thread(voicemod.probe_duration, part)
+
+            async def _do(part=part, pdur=pdur):
+                with contextlib.suppress(TelegramError):
+                    await context.bot.send_chat_action(chat.id, ChatAction.RECORD_VIDEO_NOTE)
+                with open(part, "rb") as fh:
+                    kw = {"duration": min(pdur, 60)} if pdur else {}
+                    await context.bot.send_video_note(chat_id=chat.id, video_note=InputFile(fh, filename=part.name),
+                                                      length=vnmod.SIZE, **kw, **_timeouts())
+            await _send_with_retry(_do, label=f"send_video_note:{part.name}")
+        n = len(parts)
+        done = f"✅ {n} video bulat dihantar." if n > 1 else "✅ Video bulat dihantar."
+        if dur and dur > vnmod.MAX_SECONDS:
+            if mode == "split":
+                covered = min(dur, n * vnmod.MAX_SECONDS)
+                done += f" Video asal {int(dur)} s dipecah setiap 60 s."
+                if covered < dur:
+                    done += f" Had {vnmod.MAX_PARTS} bahagian, baki selepas {int(covered)} s tidak dihantar."
+            else:
+                done += (f" Video asal {int(dur)} s, hanya 60 s pertama diambil (had video bulat). "
+                         "Hantar semula dengan caption *semua* untuk pecah ikut 60 s.")
+        with contextlib.suppress(TelegramError):
+            await status.edit_text(done, parse_mode="Markdown")
+    except vnmod.VideoNoteError as exc:
+        with contextlib.suppress(TelegramError):
+            await status.edit_text(f"❌ Gagal tukar video: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("video note failed")
+        with contextlib.suppress(TelegramError):
+            await status.edit_text(f"❌ Gagal hantar video bulat: {exc}")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 async def _do_extract_and_send(
@@ -1023,7 +1183,7 @@ def _sweep_stale(max_age_s: int = 6 * 3600) -> None:
     import time
     now = time.time()
     tmp = Path(tempfile.gettempdir())
-    for d in tmp.glob("tgextract_*"):
+    for d in [*tmp.glob("tgextract_*"), *tmp.glob("tgvoice_*")]:
         try:
             if now - d.stat().st_mtime > max_age_s:
                 shutil.rmtree(d, ignore_errors=True)
@@ -1119,6 +1279,8 @@ def main() -> None:
     app.add_handler(CommandHandler("pause", _cmd_action("pause")))
     app.add_handler(CommandHandler("sambung", _cmd_action("resume")))
     app.add_handler(CallbackQueryHandler(on_batch_button, pattern=r"^b:"))
+    app.add_handler(MessageHandler(filters.AUDIO, handle_audio))
+    app.add_handler(MessageHandler(filters.VIDEO, handle_video))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_password_text)
