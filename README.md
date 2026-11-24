@@ -97,3 +97,22 @@ telegram-extract-bot/
 1. `curl -s -X POST "http://127.0.0.1:8081/bot$TELEGRAM_EXTRACT_BOT_TOKEN/logOut"`
 2. `./stop.sh; mv local-api.env local-api.env.off; ./scripts/tgapi-supervisor.sh stop; ./start.sh`
    (cloud API mungkin menolak bot ~10 minit selepas logOut). Fail asal: `*.bak-cloud`.
+
+## Voice note & video bulat
+
+| Hantar | Hasil |
+|--------|-------|
+| Arkib (ZIP/RAR/7z/TAR…) sebagai dokumen | Diekstrak seperti biasa (tiada perubahan) |
+| Pautan post t.me / `/batch` | Seperti biasa |
+| Fail audio (mesej audio, atau dokumen MP3/M4A/WAV/OGG/FLAC/AAC/OPUS…) | Ditukar ke OGG Opus mono 48 kHz (48 kbps) dan dihantar sebagai **voice note** (`sendVoice`). Audio lebih 60 minit dipecah setiap 60 minit (maks 24 bahagian). |
+| Video (mesej video, atau dokumen MP4/MOV/MKV/WEBM…) | Ditukar ke **video bulat** (`sendVideoNote`): potong segi empat di tengah, 384×384, H.264 + AAC. Had video bulat 60 s: lalai ambil 60 s pertama sahaja. |
+| Video + caption `semua` (atau `pecah`/`split`) | Video dipecah setiap 60 s, maks 20 video bulat. |
+| Video + caption `asal` | Video tidak ditukar. |
+
+Pemilihan berdasarkan jenis fail: arkib → ekstrak, audio → voice note, video → video bulat. Voice note asli dan video bulat yang dihantar kepada bot diabaikan.
+
+## Hos 24/7 (container)
+
+`Dockerfile` + `deploy/entrypoint.sh` menjalankan pelayan telegram-bot-api tempatan (`--local`) dan bot dalam satu container.
+Pembolehubah: `TELEGRAM_EXTRACT_BOT_TOKEN`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `ACCESS_JSON_B64` (benih access.json kali pertama).
+State (`access.json`, `batches.json`) disimpan di `/data` (volume).

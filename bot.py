@@ -974,7 +974,7 @@ async def handle_post_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 # ------------------------------------------------------------------ batch
-BATCH_FILE = Path(__file__).resolve().parent / "batches.json"
+BATCH_FILE = Path(os.environ.get("AMOII_BATCH_FILE") or (Path(__file__).resolve().parent / "batches.json"))
 BATCHES: dict[str, dict] = {}
 _BATCH_TASKS: dict[str, asyncio.Task] = {}
 PROGRESS_EVERY = 20

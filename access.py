@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 logger = logging.getLogger("extract-bot")
 
-ACCESS_FILE = Path(__file__).resolve().parent / "access.json"
+ACCESS_FILE = Path(os.environ.get("AMOII_ACCESS_FILE") or (Path(__file__).resolve().parent / "access.json"))
 
 IAMBERGS_ID = 1139859641
 IAMBERGS_USERNAME = "iambergs"
