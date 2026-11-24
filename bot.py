@@ -1388,6 +1388,14 @@ async def _serve_container(app: Application, port: int) -> None:
 
 
 async def _run_container_mode(app: Application, port: int) -> None:
+    while True:  # a fresh Bot API login can hit Telegram flood control: wait instead of crash-looping
+        try:
+            await app.initialize()
+            break
+        except RetryAfter as exc:
+            wait = int(getattr(exc, "retry_after", 5) or 5) + 1
+            logger.warning("Bot API belum sedia (flood control), cuba lagi dalam %ss", wait)
+            await asyncio.sleep(wait)
     async with app:
         await app.start()
         await _post_init(app)  # run_polling normally calls this; we drive the app ourselves

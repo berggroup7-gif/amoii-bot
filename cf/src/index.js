@@ -62,7 +62,6 @@ export class AmoiiContainer extends DurableObject {
           AMOII_HTTP_PORT: String(PORT),
           ACCESS_JSON_B64: b64(access),
           BATCHES_JSON_B64: b64(batches),
-          TGAPI_SESSION_B64: session,
           TZ: "Asia/Kuala_Lumpur",
         },
       });
@@ -70,14 +69,27 @@ export class AmoiiContainer extends DurableObject {
         () => console.log("container exited"),
         (e) => console.log("container error", String(e)),
       );
-      await c.setInactivityTimeout(IDLE_MS + 5 * 60 * 1000); // backstop if alarms stop
       await this.ctx.storage.put("startedAt", Date.now());
       cold = true;
+      // hand the saved Bot API session to the pre-start gate (before telegram-bot-api starts)
+      const gateDeadline = Date.now() + 60000;
+      for (;;) {
+        try {
+          const r = await this.cfetch("/session", { method: "POST", headers: this.hdrs(), body: session });
+          if (r.ok) break;
+        } catch { /* gate not up yet */ }
+        if (Date.now() > gateDeadline) { console.log("session gate not reached"); break; }
+        await sleep(500);
+      }
     }
     const deadline = Date.now() + READY_TIMEOUT_MS;
     while (!(await this.ready())) {
       if (Date.now() > deadline) throw new Error("container not ready");
       await sleep(1000);
+    }
+    if (cold) {
+      try { await c.setInactivityTimeout(IDLE_MS + 5 * 60 * 1000); } // backstop if alarms stop
+      catch (e) { console.log("setInactivityTimeout failed", String(e)); }
     }
     await this.touch();
     return cold;
@@ -218,7 +230,9 @@ function eqConst(a, b) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const stub = env.AMOII.getByName("amoii-v2");
+    const internalReq = (request.headers.get("X-Amoii-Internal") || "") === (env.INTERNAL_SECRET || "_");
+    const doName = internalReq && url.searchParams.get("do") === "legacy" ? "amoii" : "amoii-v2";
+    const stub = env.AMOII.getByName(doName);
     if (request.method === "POST" && url.pathname === "/telegram") {
       if (!eqConst(request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "", env.WEBHOOK_SECRET || "")) {
         return new Response("forbidden", { status: 403 });

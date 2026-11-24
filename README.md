@@ -111,8 +111,19 @@ telegram-extract-bot/
 
 Pemilihan berdasarkan jenis fail: arkib → ekstrak, audio → voice note, video → video bulat. Voice note asli dan video bulat yang dihantar kepada bot diabaikan.
 
-## Hos 24/7 (container)
+## Hos: Cloudflare Containers (aktif sejak 24 Nov 2026)
 
-`Dockerfile` + `deploy/entrypoint.sh` menjalankan pelayan telegram-bot-api tempatan (`--local`) dan bot dalam satu container.
-Pembolehubah: `TELEGRAM_EXTRACT_BOT_TOKEN`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `ACCESS_JSON_B64` (benih access.json kali pertama).
-State (`access.json`, `batches.json`) disimpan di `/data` (volume).
+Aliran: Telegram webhook → Worker `amoii-bot` (`cf/`, semak `secret_token`) → Durable Object `AmoiiContainer`
+→ container (Dockerfile ini: telegram-bot-api `--local` + bot + ffmpeg/7zip/unrar).
+
+- Polisi `durable_object`, saiz custom 1/4 vCPU, 1 GiB RAM, 8 GB disk (fail sampai 2 GB).
+- Container hidup bila ada update daripada pengguna dibenarkan (orang lain ditapis di DO, container tak dikejut),
+  dan tidur ~10 minit selepas aktiviti terakhir. Kerja panjang (ekstrak/convert/batch) memastikan ia kekal hidup (had 3 jam).
+- Sesi Bot API tempatan (td.binlog) disimpan dalam storan DO dan dipulihkan setiap kali hidup (tiada login baharu → elak flood control).
+- `access.json` / `batches.json` diselaras ke storan DO.
+- Bot juga polling pelayan tempatan; pendua (webhook + tempatan) ditapis ikut chat/message id.
+- Rahsia (wrangler secret): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `WEBHOOK_SECRET`, `INTERNAL_SECRET`.
+- Deploy: `cd cf && npx wrangler deploy` (perlu Docker). Endpoint dalaman (header `X-Amoii-Internal`): `/status`, `/selfcheck`, `/stop`, `PUT /session`.
+
+Salinan box (`start.sh`/`ensure-running.sh`) ialah sandaran: dimatikan, autostart dimatikan (`AUTOSTART_DISABLED`).
+Untuk revert: padam webhook, kemudian `AMOII_FORCE=1 ./ensure-running.sh`.

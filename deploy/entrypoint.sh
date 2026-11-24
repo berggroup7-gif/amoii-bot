@@ -18,16 +18,11 @@ export TELEGRAM_BOT_API_DATA_DIR=/tmp/tgapi-data
 export MAX_DOWNLOAD_MB="${MAX_DOWNLOAD_MB:-0}" MAX_UPLOAD_MB="${MAX_UPLOAD_MB:-2000}" SPLIT_PART_MB="${SPLIT_PART_MB:-1900}"
 export PATH="/app/bin:$PATH"
 
-# Restore an already-authorised Bot API session (avoids a fresh bot login on every cold start).
-if [[ -n "${TGAPI_SESSION_B64:-}" ]]; then
-  if echo "$TGAPI_SESSION_B64" | base64 -d | tar -xz -C /tmp/tgapi-data 2>/dev/null && [[ -d /tmp/tgapi-data/BOTDIR ]]; then
-    mv /tmp/tgapi-data/BOTDIR "/tmp/tgapi-data/$TELEGRAM_EXTRACT_BOT_TOKEN"
-    echo "Bot API session restored"
-  else
-    echo "Bot API session restore failed; fresh login"
-  fi
+# Restore an already-authorised Bot API session (avoids a fresh bot login on every cold start):
+# the Durable Object POSTs it to a short-lived gate on the HTTP port before telegram-bot-api starts.
+if [[ -n "${AMOII_HTTP_PORT:-}" ]]; then
+  TELEGRAM_BOT_API_DATA_DIR=/tmp/tgapi-data python -u /app/session_gate.py
 fi
-unset TGAPI_SESSION_B64
 rm -f /tmp/tgapi.stop
 
 tgapi() {
