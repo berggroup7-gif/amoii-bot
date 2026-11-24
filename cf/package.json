@@ -1,0 +1,8 @@
+{
+  "name": "amoii-cf",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test test/*.test.js" },
+  "dependencies": { "@cloudflare/containers": "^0.3.7" },
+  "devDependencies": { "wrangler": "^4.50.0" }
+}

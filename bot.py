@@ -1267,9 +1267,115 @@ def _build_application(token: str) -> Application:
     return builder.build()
 
 
+
+# ---------- container (Cloudflare) mode: updates pushed by the Worker + local getUpdates ----------
+_SEEN: "collections.OrderedDict[str, None]" = None  # type: ignore[assignment]
+
+
+def _dedupe_key(update: Update) -> Optional[str]:
+    """Same Telegram event can arrive twice (cloud webhook + local server polling)."""
+    m = update.message or update.channel_post
+    if m is not None and m.chat is not None:
+        return f"m:{m.chat.id}:{m.message_id}"
+    if update.callback_query is not None:
+        return f"c:{update.callback_query.id}"
+    return None
+
+
+async def dedupe_updates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global _SEEN
+    import collections
+    if _SEEN is None:
+        _SEEN = collections.OrderedDict()
+    key = _dedupe_key(update)
+    if key is None:
+        return
+    if key in _SEEN:
+        raise ApplicationHandlerStop
+    _SEEN[key] = None
+    while len(_SEEN) > 5000:
+        _SEEN.popitem(last=False)
+
+
+def is_busy() -> dict:
+    tmp = Path(tempfile.gettempdir())
+    jobs = len([*tmp.glob("tgextract_*"), *tmp.glob("tgvoice_*")])
+    batches = sum(1 for t in _BATCH_TASKS.values() if not t.done())
+    return {"busy": bool(jobs or batches), "jobs": jobs, "batches": batches}
+
+
+def export_state() -> dict:
+    try:
+        acc = json.loads(access.ACCESS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        acc = None
+    return {"access": acc, "batches": BATCHES}
+
+
+async def _serve_container(app: Application, port: int) -> None:
+    from aiohttp import web
+
+    secret = os.environ.get("AMOII_INTERNAL_SECRET", "")
+
+    def _authed(req) -> bool:
+        return not secret or req.headers.get("X-Amoii-Internal") == secret
+
+    async def update_h(req):
+        if not _authed(req):
+            return web.json_response({"ok": False}, status=403)
+        try:
+            data = await req.json()
+            upd = Update.de_json(data, app.bot)
+        except Exception:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": "bad update"}, status=400)
+        if upd is not None:
+            await app.update_queue.put(upd)
+        return web.json_response({"ok": True})
+
+    async def busy_h(req):
+        return web.json_response(is_busy())
+
+    async def state_h(req):
+        if not _authed(req):
+            return web.json_response({"ok": False}, status=403)
+        return web.json_response(export_state())
+
+    async def health_h(req):
+        return web.json_response({"ok": True})
+
+    web_app = web.Application(client_max_size=4 * 1024 * 1024)
+    web_app.add_routes([web.post("/update", update_h), web.get("/busy", busy_h),
+                        web.get("/state", state_h), web.get("/health", health_h)])
+    runner = web.AppRunner(web_app, access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    logger.info("Container mode: HTTP ingest on :%s", port)
+
+
+async def _run_container_mode(app: Application, port: int) -> None:
+    async with app:
+        await app.start()
+        await _post_init(app)  # run_polling normally calls this; we drive the app ourselves
+        await app.updater.start_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+        await _serve_container(app, port)
+        stop = asyncio.Event()
+        import signal
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(sig, stop.set)
+        await stop.wait()
+        logger.info("Container mode: stopping")
+        await app.updater.stop()
+        await app.stop()
+
+
 def main() -> None:
     token = _token()
     app = _build_application(token)
+    port = int(os.environ.get("AMOII_HTTP_PORT", "0") or 0)
+    if port:
+        app.add_handler(TypeHandler(Update, dedupe_updates), group=-2)
     app.add_handler(TypeHandler(Update, gate_access), group=-1)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
@@ -1289,6 +1395,10 @@ def main() -> None:
     if app.job_queue is not None:
         app.job_queue.run_repeating(_sweep_job, interval=1800, first=1800)
     logger.info("Kawalan akses aktif. Pemilik: @iambergs, @helloojaja (ikat id pada mesej pertama).")
+    if port:
+        logger.info("Bot ekstrak arkib bermula (container mode)…")
+        asyncio.run(_run_container_mode(app, port))
+        return
     logger.info("Bot ekstrak arkib bermula (polling)…")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
