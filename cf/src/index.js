@@ -19,6 +19,15 @@ export class AmoiiContainer extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.env = env;
+    // the inactivity timeout does not survive a Durable Object restart (e.g. a deploy): re-apply it
+    if (ctx.container?.running) {
+      void ctx.blockConcurrencyWhile(() => this.keepAlive());
+    }
+  }
+
+  async keepAlive() {
+    try { await this.ctx.container.setInactivityTimeout(IDLE_MS + 5 * 60 * 1000); }
+    catch (e) { console.log("setInactivityTimeout failed", String(e)); }
   }
 
   hdrs() {
@@ -87,10 +96,7 @@ export class AmoiiContainer extends DurableObject {
       if (Date.now() > deadline) throw new Error("container not ready");
       await sleep(1000);
     }
-    if (cold) {
-      try { await c.setInactivityTimeout(IDLE_MS + 5 * 60 * 1000); } // backstop if alarms stop
-      catch (e) { console.log("setInactivityTimeout failed", String(e)); }
-    }
+    await this.keepAlive(); // backstop if alarms stop
     await this.touch();
     return cold;
   }
@@ -186,6 +192,7 @@ export class AmoiiContainer extends DurableObject {
       await this.ctx.storage.delete("busySince");
       return; // nothing to supervise; no new alarm
     }
+    await this.keepAlive();
     const now = Date.now();
     let busy = false;
     if (await this.ready()) {
