@@ -18,7 +18,7 @@ from telegram import (
     InputMediaPhoto, InputMediaVideo, Update,
 )
 from telegram.constants import ChatAction
-from telegram.error import RetryAfter, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -119,16 +119,18 @@ ZIP · RAR · 7z · TAR · TAR.GZ/TGZ · TAR.BZ2 · TAR.XZ · GZ
 • Letak kata laluan dalam *caption* fail, ATAU
 • Jika arkib berkunci, saya akan minta kata laluan — balas dengan teks.
 
-*Link post Telegram public:*
-• Hantar link seperti https://t.me/namachannel/123
+*Link post Telegram:*
+• Public: https://t.me/namachannel/123
+• Peribadi (t.me/c/…): https://t.me/c/1234567890/123 — @AmoiibOT mesti jadi ahli atau admin, dan kandungan *tidak* dilindungi
 
-*Batch download (channel public):*
-• Hantar julat: https://t.me/namachannel/1-500
+*Batch download:*
+• Julat public: https://t.me/namachannel/1-500
+• Julat peribadi: https://t.me/c/1234567890/1-500
 • Atau 2 link (pertama & terakhir) dalam satu mesej
 • Atau /batch <link pertama> <link terakhir>
 • Kawal: butang ⏸ Pause / ▶️ Sambung / ⏹ Stop, atau /pause, /sambung, /cancel
 
-_Hanya channel/grup public tanpa sekatan. Link peribadi (t.me/c/…) dan kandungan dilindungi tidak disokong._
+_Kandungan dilindungi (Restrict Saving Content) tidak disokong. Jika group/channel milik sendiri, matikan sekatan itu dahulu. Untuk pautan t.me/c/…, masukkan @AmoiibOT sebagai ahli atau admin dahulu._
 
 Taip /help untuk maklumat had & tip.
 """
@@ -148,9 +150,16 @@ def _help_text() -> str:
 • Caption pada fail = kata laluan, atau
 • Balas mesej permintaan kata laluan dengan teks kata laluan
 
+*Link post Telegram:*
+• Public: https://t.me/namachannel/123
+• Peribadi: https://t.me/c/1234567890/123 (dan julat / 2 link / /batch)
+• @AmoiibOT mesti jadi ahli atau admin untuk pautan t.me/c/…
+• Kandungan dilindungi (Restrict Saving Content) *tidak* disokong — matikan sekatan itu dahulu jika milik sendiri
+
 *Perintah:*
 /start — mula
 /help — bantuan ini
+/batch — muat turun julat post (public atau t.me/c/…)
 /izin — urus senarai pengguna (pemilik sahaja)
 
 *Voice note:* hantar fail audio (MP3, M4A, WAV, OGG…) dan saya hantar balik sebagai voice note Telegram.
@@ -944,14 +953,106 @@ async def _chat_is_protected(bot, username: str) -> bool:
     return bool(getattr(info, "has_protected_content", False)) or getattr(info, "type", "") == "private"
 
 
+def _classify_copy_error(exc: BaseException) -> str:
+    """Classify a copy_message/get_chat failure: protected | missing | inaccessible | other."""
+    s = str(exc).lower()
+    if any(x in s for x in (
+        "protected content",
+        "can't be forwarded",
+        "can't be copied",
+        "cannot be forwarded",
+        "cannot be copied",
+        "chat_forwards_restricted",
+        "forwards restricted",
+        "noforwards",
+    )):
+        return "protected"
+    if any(x in s for x in (
+        "message to copy not found",
+        "message to forward not found",
+        "message_id_invalid",
+        "message not found",
+        "msgidinvalid",
+        "msg_id_invalid",
+    )):
+        return "missing"
+    if isinstance(exc, Forbidden) or any(x in s for x in (
+        "not a member",
+        "bot was kicked",
+        "bot was blocked",
+        "chat not found",
+        "have no access",
+        "chat_id_invalid",
+        "peer_id_invalid",
+    )):
+        return "inaccessible"
+    return "other"
+
+
+async def _inspect_private_source(bot, source_chat_id: int) -> Optional[str]:
+    """Return an error message if the private source cannot be copied, else None.
+
+    Never attempts to bypass has_protected_content.
+    """
+    try:
+        info = await _send_with_retry(lambda: bot.get_chat(source_chat_id), label="get_chat")
+    except (Forbidden, BadRequest, TelegramError):
+        return tlink.MSG["private_inaccessible"]
+    if bool(getattr(info, "has_protected_content", False)):
+        return tlink.MSG["protected"]
+    return None
+
+
+async def _copy_private_message(bot, target_chat_id: int, source_chat_id: int, message_id: int):
+    return await _send_with_retry(
+        lambda: bot.copy_message(
+            chat_id=target_chat_id,
+            from_chat_id=source_chat_id,
+            message_id=message_id,
+        ),
+        label="copy_message",
+    )
+
+
+async def _copy_private_or_reason(bot, target_chat_id: int, source_chat_id: int, message_id: int):
+    """Copy one message. Returns ('ok', None) or ('protected'|'missing'|'inaccessible'|'other', exc)."""
+    try:
+        await _copy_private_message(bot, target_chat_id, source_chat_id, message_id)
+        return "ok", None
+    except (Forbidden, BadRequest, TelegramError) as exc:
+        return _classify_copy_error(exc), exc
+
+
 async def handle_post_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Fetch a PUBLIC, unrestricted t.me post via the public web preview and send it back."""
+    """Fetch a public t.me post via web preview, or copy a private t.me/c/ post via Bot API."""
     msg = update.message
     chat_id = update.effective_chat.id
     try:
         link = tlink.parse_link(msg.text)
     except tlink.LinkError as exc:
         await msg.reply_text(tlink.MSG[exc.code])
+        return
+    if link.is_private:
+        err = await _inspect_private_source(context.bot, link.chat_id)
+        if err:
+            await msg.reply_text(err)
+            return
+        status = await msg.reply_text("⏳ Menyalin post peribadi…")
+        kind, exc = await _copy_private_or_reason(context.bot, chat_id, link.chat_id, link.msg_id)
+        if kind == "ok":
+            await status.edit_text(f"✅ Post t.me/c/{link.internal_id}/{link.msg_id} disalin.")
+            return
+        if kind == "protected":
+            await status.edit_text(tlink.MSG["protected"])
+            return
+        if kind == "inaccessible":
+            await status.edit_text(tlink.MSG["private_inaccessible"])
+            return
+        if kind == "missing":
+            await status.edit_text(tlink.MSG["missing"])
+            return
+        logger.warning("private copy failed: %s", exc)
+        await status.edit_text(f"⚠️ Gagal salin post: {exc}")
         return
     if await _chat_is_protected(context.bot, link.username):
         await msg.reply_text(tlink.MSG["protected"])
@@ -1000,10 +1101,16 @@ def _batch_kb(uid: str, paused: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[first, InlineKeyboardButton("⏹ Stop", callback_data=f"b:stop:{uid}")]])
 
 
+def _batch_source_label(b: dict) -> str:
+    if b.get("source_chat_id"):
+        return f"t.me/c/{b.get('internal_id') or '?'}"
+    return f"@{b['username']}"
+
+
 def _batch_text(b: dict, state: str) -> str:
     done = b["next"] - b["start"]
     total = b["end"] - b["start"] + 1
-    return (f"📦 Batch @{b['username']} #{b['start']}–#{b['end']}\n"
+    return (f"📦 Batch {_batch_source_label(b)} #{b['start']}–#{b['end']}\n"
             f"Status: {state}\n"
             f"Diproses: {done}/{total} (seterusnya #{b['next']})\n"
             f"Dihantar: {b['sent']} · Dilangkau: {b['skipped']}")
@@ -1039,20 +1146,46 @@ async def _run_batch(app: Application, uid: str) -> None:
                     return
                 if b["next"] > b["end"]:
                     break
-                link = tlink.PostLink(username=b["username"], msg_id=b["next"], single=True)
+                mid = b["next"]
                 ok = False
+                stop_reason = None
                 try:
-                    pc = await _fetch_post(client, link)
-                    if not pc.error:
-                        ok = await _send_post(ctx, b["chat_id"], client, link, pc, batch=True)
+                    if b.get("source_chat_id"):
+                        kind, exc = await _copy_private_or_reason(
+                            bot, b["chat_id"], b["source_chat_id"], mid)
+                        if kind == "ok":
+                            ok = True
+                        elif kind == "protected":
+                            stop_reason = "protected"
+                        elif kind == "inaccessible":
+                            stop_reason = "inaccessible"
+                        elif kind == "missing":
+                            ok = False
+                        else:
+                            logger.warning("batch private copy #%s failed: %s", mid, exc)
+                    else:
+                        link = tlink.PostLink(username=b["username"], msg_id=mid, single=True)
+                        pc = await _fetch_post(client, link)
+                        if not pc.error:
+                            ok = await _send_post(ctx, b["chat_id"], client, link, pc, batch=True)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("batch post #%s failed: %s", link.msg_id, exc)
+                    logger.warning("batch post #%s failed: %s", mid, exc)
                 b = BATCHES.get(uid)
                 if not b:
                     return
-                b["next"] = link.msg_id + 1
+                if stop_reason:
+                    BATCHES.pop(uid, None)
+                    _save_batches()
+                    msg = tlink.MSG["protected"] if stop_reason == "protected" else tlink.MSG["private_inaccessible"]
+                    await _batch_edit(bot, b, "⏹ Dihentikan", None)
+                    await bot.send_message(
+                        b["chat_id"],
+                        f"{msg}\n🏁 Batch dihentikan. Dihantar: {b['sent']} · Dilangkau: {b['skipped']}",
+                    )
+                    return
+                b["next"] = mid + 1
                 b["sent" if ok else "skipped"] += 1
                 _save_batches()
                 since += 1
@@ -1079,11 +1212,19 @@ async def _start_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, rng: 
     if uid in BATCHES:
         await msg.reply_text(tlink.MSG["batch_busy"])
         return
-    if await _chat_is_protected(context.bot, rng.username):
+    if rng.is_private:
+        err = await _inspect_private_source(context.bot, rng.chat_id)
+        if err:
+            await msg.reply_text(err)
+            return
+    elif await _chat_is_protected(context.bot, rng.username):
         await msg.reply_text(tlink.MSG["protected"])
         return
     b = {"chat_id": update.effective_chat.id, "username": rng.username, "start": rng.start,
          "end": rng.end, "next": rng.start, "sent": 0, "skipped": 0, "status": "running"}
+    if rng.is_private:
+        b["source_chat_id"] = rng.chat_id
+        b["internal_id"] = rng.internal_id
     status = await msg.reply_text(_batch_text(b, "▶️ Berjalan"), reply_markup=_batch_kb(uid, False))
     b["status_id"] = status.message_id
     BATCHES[uid] = b

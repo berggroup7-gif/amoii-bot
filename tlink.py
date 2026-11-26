@@ -1,7 +1,10 @@
-"""Public Telegram post links (t.me/<username>/<id>) via the public web preview.
+"""Telegram post links: public t.me/<username>/<id> and private t.me/c/<id>/<msg>.
 
-Only public, unrestricted posts are supported: no private (t.me/c/...) links,
-no invite links, no user sessions, and protected content is refused.
+Public posts are fetched via the public web preview. Private t.me/c/... links
+are resolved to chat_id = int("-100" + internal_id) and copied via Bot API
+only when the bot is a member/admin and has_protected_content is false.
+
+Invite links are refused. Protected content is never bypassed.
 """
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ _USER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
 
 
 class LinkError(Exception):
-    """code: private | invite | invalid"""
+    """code: invite | invalid | mismatch | batch_usage | ..."""
 
     def __init__(self, code: str):
         super().__init__(code)
@@ -34,11 +37,28 @@ class PostLink:
     username: str
     msg_id: int
     single: bool = False
+    chat_id: Optional[int] = None  # set for t.me/c/<internal_id>/... links
+    internal_id: Optional[str] = None
+
+    @property
+    def is_private(self) -> bool:
+        return self.chat_id is not None
 
 
 def find_link(text: str) -> Optional[str]:
     m = _LINK_RE.search(text or "")
     return m.group(0) if m else None
+
+
+def private_chat_id(internal_id: str) -> int:
+    """Map t.me/c/<internal_id> to the Bot API chat id (-100<internal_id>)."""
+    if not internal_id or not internal_id.isdigit() or int(internal_id) <= 0:
+        raise LinkError("invalid")
+    return int("-100" + internal_id)
+
+
+def _single_flag(query: str) -> bool:
+    return "single" in [q.split("=")[0] for q in (query or "").split("&") if q]
 
 
 def parse_link(text: str) -> PostLink:
@@ -52,7 +72,25 @@ def parse_link(text: str) -> PostLink:
     if head.startswith("+") or head.lower() == "joinchat":
         raise LinkError("invite")
     if head.lower() == "c":
-        raise LinkError("private")
+        # t.me/c/<internal_id>/<msg_id>
+        # t.me/c/<internal_id>/<topic_id>/<msg_id>
+        if len(parts) < 3:
+            raise LinkError("invalid")
+        internal_id = parts[1]
+        nums = parts[2:]
+        if not nums or not all(p.isdigit() for p in nums) or len(nums) > 2:
+            raise LinkError("invalid")
+        msg_id = int(nums[-1])
+        if msg_id <= 0:
+            raise LinkError("invalid")
+        chat_id = private_chat_id(internal_id)
+        return PostLink(
+            username="",
+            msg_id=msg_id,
+            single=_single_flag(query),
+            chat_id=chat_id,
+            internal_id=str(int(internal_id)),
+        )
     if head.lower() == "s" and len(parts) >= 3:
         parts = parts[1:]
         head = parts[0]
@@ -65,8 +103,7 @@ def parse_link(text: str) -> PostLink:
     msg_id = int(nums[-1])
     if msg_id <= 0:
         raise LinkError("invalid")
-    single = "single" in [q.split("=")[0] for q in query.split("&") if q]
-    return PostLink(username=head, msg_id=msg_id, single=single)
+    return PostLink(username=head, msg_id=msg_id, single=_single_flag(query))
 
 
 @dataclass
@@ -117,13 +154,21 @@ def embed_url(link: PostLink) -> str:
 
 
 MSG = {
-    "private": "🔒 Link peribadi (t.me/c/…) tidak disokong. Hanya post dari channel/grup public tanpa sekatan.",
-    "invite": "🔒 Link jemputan tidak disokong. Hantar link post public seperti https://t.me/namachannel/123",
-    "invalid": "⚠️ Link tidak sah. Contoh: https://t.me/namachannel/123",
-    "protected": "🔒 Post ini dilindungi (sekatan simpan kandungan). Hanya post public tanpa sekatan disokong.",
-    "not_found": "⚠️ Post tidak dijumpai atau tidak tersedia secara public. Hanya post public tanpa sekatan disokong.",
+    "private_inaccessible": (
+        "🔒 @AmoiibOT perlu dimasukkan sebagai ahli atau admin dalam "
+        "group/channel peribadi itu dahulu. Pautan t.me/c/… hanya disokong "
+        "jika Amoii ada di dalam chat tersebut dan kandungan tidak dilindungi."
+    ),
+    "invite": "🔒 Link jemputan tidak disokong. Hantar link post public seperti https://t.me/namachannel/123 atau pautan peribadi t.me/c/… (Amoii mesti jadi ahli/admin).",
+    "invalid": "⚠️ Link tidak sah. Contoh: https://t.me/namachannel/123 atau https://t.me/c/1234567890/123",
+    "protected": (
+        "🔒 Kandungan dilindungi (Restrict Saving Content) tidak disokong. "
+        "Jika group/channel ini milik sendiri, matikan Restrict Saving Content dahulu."
+    ),
+    "not_found": "⚠️ Post tidak dijumpai atau tidak tersedia. Untuk pautan public, pastikan post boleh dilihat tanpa log masuk. Untuk t.me/c/…, pastikan mesej masih wujud dan Amoii ada dalam chat itu.",
     "unsupported": "ℹ️ Media post ini (dokumen/audio/fail besar) tidak tersedia dalam pratonton public.",
     "empty": "ℹ️ Post ini tiada teks/media yang boleh diambil dari pratonton public.",
+    "missing": "⚠️ Post tidak dijumpai atau sudah dipadam.",
 }
 
 
@@ -133,6 +178,11 @@ _RANGE_RE = re.compile(
     r"(?P<user>[^\s/?#]+)/(?P<a>\d+)\s*-\s*(?P<b>\d+)",
     re.IGNORECASE,
 )
+_PRIVATE_RANGE_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/c/"
+    r"(?P<internal>\d+)/(?P<a>\d+)\s*-\s*(?P<b>\d+)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -140,52 +190,87 @@ class BatchRange:
     username: str
     start: int
     end: int
+    chat_id: Optional[int] = None
+    internal_id: Optional[str] = None
 
     @property
     def total(self) -> int:
         return self.end - self.start + 1
 
+    @property
+    def is_private(self) -> bool:
+        return self.chat_id is not None
+
 
 def parse_batch(text: str) -> Optional[BatchRange]:
-    """Return a BatchRange for 't.me/name/1-1000', two links, or '/batch l1 l2'.
+    """Return a BatchRange for a range, two links, or '/batch l1 l2'.
+
+    Supports public t.me/<user>/<start>-<end> and private
+    t.me/c/<internal_id>/<start>-<end> (also 2-link and /batch forms).
 
     Returns None if the text is not a batch request (single link / no link).
-    Raises LinkError for private/invite/invalid or mismatched channels.
+    Raises LinkError for invite/invalid or mismatched channels.
     """
     text = (text or "").strip()
     is_cmd = text.lower().startswith("/batch")
-    if re.search(r"(?:t\.me|telegram\.me|telegram\.dog)/c/", text, re.I):
-        raise LinkError("private")
+    m = _PRIVATE_RANGE_RE.search(text)
+    if m:
+        a, b = int(m.group("a")), int(m.group("b"))
+        if a <= 0 or b <= 0:
+            raise LinkError("invalid")
+        internal_id = m.group("internal")
+        chat_id = private_chat_id(internal_id)
+        return BatchRange(
+            username="",
+            start=min(a, b),
+            end=max(a, b),
+            chat_id=chat_id,
+            internal_id=str(int(internal_id)),
+        )
     m = _RANGE_RE.search(text)
     if m:
         head = m.group("user")
         if head.startswith("+") or head.lower() == "joinchat":
             raise LinkError("invite")
         if head.lower() == "c":
-            raise LinkError("private")
+            # Unreachable for well-formed t.me/c/<id>/<a>-<b> (handled above),
+            # but keep a hard stop for any leftover /c/ range shape.
+            raise LinkError("invalid")
         p = parse_link(f"https://t.me/{head}/{m.group('a')}")
         a, b = int(m.group("a")), int(m.group("b"))
-        if b <= 0:
+        if a <= 0 or b <= 0:
             raise LinkError("invalid")
         return BatchRange(p.username, min(a, b), max(a, b))
     links = [x.group(0) for x in _LINK_RE.finditer(text)]
     if len(links) >= 2:
         p1, p2 = parse_link(links[0]), parse_link(links[1])
+        if p1.is_private or p2.is_private:
+            if not (p1.is_private and p2.is_private) or p1.chat_id != p2.chat_id:
+                raise LinkError("mismatch")
+            return BatchRange(
+                username="",
+                start=min(p1.msg_id, p2.msg_id),
+                end=max(p1.msg_id, p2.msg_id),
+                chat_id=p1.chat_id,
+                internal_id=p1.internal_id,
+            )
         if p1.username.lower() != p2.username.lower():
             raise LinkError("mismatch")
         return BatchRange(p1.username, min(p1.msg_id, p2.msg_id), max(p1.msg_id, p2.msg_id))
     if is_cmd:
-        if links:
-            raise LinkError("batch_usage")
         raise LinkError("batch_usage")
     return None
 
 
 MSG.update({
-    "mismatch": "⚠️ Kedua-dua link mesti dari channel yang sama.",
+    "mismatch": "⚠️ Kedua-dua link mesti dari channel/group yang sama.",
     "batch_usage": ("ℹ️ Cara guna batch:\n"
                     "• /batch https://t.me/namachannel/10 https://t.me/namachannel/50\n"
+                    "• /batch https://t.me/c/1234567890/10 https://t.me/c/1234567890/50\n"
                     "• atau hantar: https://t.me/namachannel/10-50\n"
-                    "• atau hantar 2 link (pertama & terakhir) dalam satu mesej"),
+                    "• atau hantar: https://t.me/c/1234567890/10-50\n"
+                    "• atau hantar 2 link (pertama & terakhir) dalam satu mesej\n"
+                    "Pautan t.me/c/… memerlukan @AmoiibOT sebagai ahli/admin, dan kandungan tidak dilindungi."),
     "batch_busy": "⏳ Anda sudah ada batch yang sedang berjalan. Tekan Stop atau /cancel dahulu.",
+    "batch_protected_stop": "🔒 Batch dihentikan: kandungan dilindungi (Restrict Saving Content) tidak disokong.",
 })

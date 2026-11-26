@@ -91,7 +91,7 @@ telegram-extract-bot/
 - Kredensial: `/workspace/.tg_api_amoiibot.env` (TG_API_ID / TG_API_HASH).
 - Tetapan: `local-api.env` (dibaca oleh `start.sh`; juga memulakan pelayan).
 - Muat turun: tiada had; muat naik: 2000 MB; fail lebih besar dipecah ~1900 MB.
-- Link post public + batch (`/batch`, julat `t.me/nama/1-500`), keadaan batch dalam `batches.json`.
+- Link post public (`t.me/nama/123`) dan peribadi `t.me/c/<id>/<msg>` (serta julat / 2 link / `/batch`) jika bot ialah ahli/admin dan kandungan tidak dilindungi. Kandungan dilindungi (Restrict Saving Content) tidak disokong. Keadaan batch dalam `batches.json`.
 
 ### Rollback ke api.telegram.org
 1. `curl -s -X POST "http://127.0.0.1:8081/bot$TELEGRAM_EXTRACT_BOT_TOKEN/logOut"`
