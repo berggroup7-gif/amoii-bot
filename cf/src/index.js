@@ -2,6 +2,7 @@
 // (durable_object scheduling policy; container sleeps ~10 min after the last activity).
 import { DurableObject } from "cloudflare:workers";
 import { isAllowed } from "./access.js";
+import { applyContainerState } from "./state.js";
 
 const PORT = 8080;
 const IDLE_MS = 10 * 60 * 1000;          // stop after 10 min without updates / jobs
@@ -59,6 +60,7 @@ export class AmoiiContainer extends DurableObject {
       const access = (await this.ctx.storage.get("access")) || { helloojaja_id: null, allowed: [] };
       const batches = (await this.ctx.storage.get("batches")) || {};
       const session = (await this.ctx.storage.get("session")) || "";
+      const userSession = (await this.ctx.storage.get("user_session")) || null;
       c.start({
         image: c.images.amoii,
         instance: INSTANCE,
@@ -71,6 +73,7 @@ export class AmoiiContainer extends DurableObject {
           AMOII_HTTP_PORT: String(PORT),
           ACCESS_JSON_B64: b64(access),
           BATCHES_JSON_B64: b64(batches),
+          USER_SESSION_B64: userSession ? b64(userSession) : "",
           TZ: "Asia/Kuala_Lumpur",
         },
       });
@@ -112,8 +115,9 @@ export class AmoiiContainer extends DurableObject {
       const r = await this.cfetch("/state", { headers: this.hdrs() });
       if (!r.ok) return;
       const s = await r.json();
-      if (s.access) await this.ctx.storage.put("access", s.access);
-      if (s.batches) await this.ctx.storage.put("batches", s.batches);
+      const { puts, deletes } = applyContainerState(s);
+      if (Object.keys(puts).length) await this.ctx.storage.put(puts);
+      for (const k of deletes) await this.ctx.storage.delete(k);
     } catch (e) {
       console.log("syncState failed", String(e));
     }
@@ -147,6 +151,7 @@ export class AmoiiContainer extends DurableObject {
     const cold = await this.ensureRunning();
     const r = await this.cfetch("/update", { method: "POST", headers: this.hdrs(), body: JSON.stringify(update) });
     if (!r.ok) throw new Error(`container /update ${r.status}`);
+    await this.syncState(); // persist access/batches/encrypted user session immediately
     return { status: cold ? "delivered-cold" : "delivered" };
   }
 

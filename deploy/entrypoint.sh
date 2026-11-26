@@ -5,6 +5,7 @@ set -uo pipefail
 STATE="${AMOII_STATE_DIR:-/data}"
 mkdir -p "$STATE" /tmp/tgapi-data /tmp/tgapi-tmp
 export AMOII_ACCESS_FILE="$STATE/access.json" AMOII_BATCH_FILE="$STATE/batches.json"
+export AMOII_USER_SESSION_FILE="$STATE/user_session.enc"
 if [[ ! -s "$AMOII_ACCESS_FILE" && -n "${ACCESS_JSON_B64:-}" ]]; then
   echo "$ACCESS_JSON_B64" | base64 -d > "$AMOII_ACCESS_FILE" && chmod 600 "$AMOII_ACCESS_FILE"
   echo "access.json seeded"
@@ -12,7 +13,11 @@ fi
 if [[ ! -s "$AMOII_BATCH_FILE" && -n "${BATCHES_JSON_B64:-}" ]]; then
   echo "$BATCHES_JSON_B64" | base64 -d > "$AMOII_BATCH_FILE" && echo "batches.json seeded"
 fi
-unset ACCESS_JSON_B64 BATCHES_JSON_B64
+if [[ ! -s "$AMOII_USER_SESSION_FILE" && -n "${USER_SESSION_B64:-}" ]]; then
+  echo "$USER_SESSION_B64" | base64 -d > "$AMOII_USER_SESSION_FILE" && chmod 600 "$AMOII_USER_SESSION_FILE"
+  echo "user session seeded"
+fi
+unset ACCESS_JSON_B64 BATCHES_JSON_B64 USER_SESSION_B64
 export TELEGRAM_API_BASE_URL=http://127.0.0.1:8081
 export TELEGRAM_BOT_API_DATA_DIR=/tmp/tgapi-data
 export MAX_DOWNLOAD_MB="${MAX_DOWNLOAD_MB:-0}" MAX_UPLOAD_MB="${MAX_UPLOAD_MB:-2000}" SPLIT_PART_MB="${SPLIT_PART_MB:-1900}"

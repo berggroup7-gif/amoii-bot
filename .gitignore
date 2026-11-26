@@ -9,3 +9,5 @@ batches.json
 access*.json
 data/
 bin/
+user_session.enc
+*.enc

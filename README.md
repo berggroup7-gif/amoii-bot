@@ -91,7 +91,7 @@ telegram-extract-bot/
 - Kredensial: `/workspace/.tg_api_amoiibot.env` (TG_API_ID / TG_API_HASH).
 - Tetapan: `local-api.env` (dibaca oleh `start.sh`; juga memulakan pelayan).
 - Muat turun: tiada had; muat naik: 2000 MB; fail lebih besar dipecah ~1900 MB.
-- Link post public (`t.me/nama/123`) dan peribadi `t.me/c/<id>/<msg>` (serta julat / 2 link / `/batch`) jika bot ialah ahli/admin dan kandungan tidak dilindungi. Kandungan dilindungi (Restrict Saving Content) tidak disokong. Keadaan batch dalam `batches.json`.
+- Link post public (`t.me/nama/123`) dan peribadi `t.me/c/<id>/<msg>` (serta julat / 2 link / `/batch`) jika bot ialah ahli/admin dan kandungan tidak dilindungi. Jika bot tiada dalam chat itu, pemilik (`@iambergs`, DM) boleh `/login` akaun Telegram sebagai sandaran. Kandungan dilindungi (Restrict Saving Content) tidak pernah dipintas. Keadaan batch dalam `batches.json`; sesi akaun disulitkan dalam `user_session.enc`.
 
 ### Rollback ke api.telegram.org
 1. `curl -s -X POST "http://127.0.0.1:8081/bot$TELEGRAM_EXTRACT_BOT_TOKEN/logOut"`
@@ -120,7 +120,7 @@ Aliran: Telegram webhook → Worker `amoii-bot` (`cf/`, semak `secret_token`) �
 - Container hidup bila ada update daripada pengguna dibenarkan (orang lain ditapis di DO, container tak dikejut),
   dan tidur ~10 minit selepas aktiviti terakhir. Kerja panjang (ekstrak/convert/batch) memastikan ia kekal hidup (had 3 jam).
 - Sesi Bot API tempatan (td.binlog) disimpan dalam storan DO dan dipulihkan setiap kali hidup (tiada login baharu → elak flood control).
-- `access.json` / `batches.json` diselaras ke storan DO.
+- `access.json` / `batches.json` / sesi akaun tersulit (`user_session.enc`) diselaras ke storan DO.
 - Bot juga polling pelayan tempatan; pendua (webhook + tempatan) ditapis ikut chat/message id.
 - Rahsia (wrangler secret): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `WEBHOOK_SECRET`, `INTERNAL_SECRET`.
 - Deploy: `cd cf && npx wrangler deploy` (perlu Docker). Endpoint dalaman (header `X-Amoii-Internal`): `/status`, `/selfcheck`, `/stop`, `PUT /session`.

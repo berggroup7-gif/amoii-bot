@@ -3,3 +3,5 @@ py7zr>=0.20
 rarfile>=4.0
 Pillow>=10
 aiohttp>=3.9
+telethon>=1.36
+cryptography>=42

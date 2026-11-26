@@ -36,6 +36,7 @@ import httpx
 import access
 import media as mediamod
 import tlink
+import user_session
 import voice as voicemod
 import videonote as vnmod
 from extract import (
@@ -121,7 +122,7 @@ ZIP · RAR · 7z · TAR · TAR.GZ/TGZ · TAR.BZ2 · TAR.XZ · GZ
 
 *Link post Telegram:*
 • Public: https://t.me/namachannel/123
-• Peribadi (t.me/c/…): https://t.me/c/1234567890/123 — @AmoiibOT mesti jadi ahli atau admin, dan kandungan *tidak* dilindungi
+• Peribadi (t.me/c/…): https://t.me/c/1234567890/123 — @AmoiibOT sebagai ahli/admin, *atau* (pemilik) `/login` akaun jika bot tiada dalam chat. Kandungan *tidak* dilindungi.
 
 *Batch download:*
 • Julat public: https://t.me/namachannel/1-500
@@ -130,7 +131,7 @@ ZIP · RAR · 7z · TAR · TAR.GZ/TGZ · TAR.BZ2 · TAR.XZ · GZ
 • Atau /batch <link pertama> <link terakhir>
 • Kawal: butang ⏸ Pause / ▶️ Sambung / ⏹ Stop, atau /pause, /sambung, /cancel
 
-_Kandungan dilindungi (Restrict Saving Content) tidak disokong. Jika group/channel milik sendiri, matikan sekatan itu dahulu. Untuk pautan t.me/c/…, masukkan @AmoiibOT sebagai ahli atau admin dahulu._
+_Kandungan dilindungi (Restrict Saving Content) tidak disokong. Jika group/channel milik sendiri, matikan sekatan itu dahulu. Untuk t.me/c/…, masukkan @AmoiibOT sebagai ahli/admin, atau (pemilik, DM) taip /login._
 
 Taip /help untuk maklumat had & tip.
 """
@@ -153,13 +154,16 @@ def _help_text() -> str:
 *Link post Telegram:*
 • Public: https://t.me/namachannel/123
 • Peribadi: https://t.me/c/1234567890/123 (dan julat / 2 link / /batch)
-• @AmoiibOT mesti jadi ahli atau admin untuk pautan t.me/c/…
+• @AmoiibOT sebagai ahli/admin, *atau* (pemilik, DM) `/login` akaun jika bot tiada dalam chat
 • Kandungan dilindungi (Restrict Saving Content) *tidak* disokong — matikan sekatan itu dahulu jika milik sendiri
 
 *Perintah:*
 /start — mula
 /help — bantuan ini
 /batch — muat turun julat post (public atau t.me/c/…)
+/login — log masuk akaun Telegram (pemilik, DM sahaja)
+/akaun — status akaun log masuk
+/logout — log keluar dan padam sesi
 /izin — urus senarai pengguna (pemilik sahaja)
 
 *Voice note:* hantar fail audio (MP3, M4A, WAV, OGG…) dan saya hantar balik sebagai voice note Telegram.
@@ -809,6 +813,8 @@ async def handle_password_text(
     user = update.effective_user
     if not user:
         return
+    if await user_session.handle_login_text(update, context):
+        return
     pending = _pending(context)
     job = pending.get(user.id)
     if not job:
@@ -1023,6 +1029,94 @@ async def _copy_private_or_reason(bot, target_chat_id: int, source_chat_id: int,
         return _classify_copy_error(exc), exc
 
 
+
+async def _send_account_post(context, chat_id: int, post: "user_session.AccountPost", tmpdir: Path) -> bool:
+    """Send text + downloaded media to the user via the bot (never via the user account)."""
+    sent = False
+    if post.text and not post.files:
+        await _send_with_retry(lambda: context.bot.send_message(chat_id, post.text[:4096]), label="account_text")
+        return True
+    if post.text and post.files:
+        if len(post.text) > 1024:
+            await _send_with_retry(lambda: context.bot.send_message(chat_id, post.text[:4096]), label="account_text")
+            post = user_session.AccountPost(text="", files=post.files)
+    if post.files:
+        items = []
+        for i, path in enumerate(post.files):
+            cap = post.text if i == 0 and post.text else path.name
+            items.append((path, cap))
+        res = await _send_items(context, chat_id, items, work_dir=tmpdir, pause=0.4)
+        sent = res["sent"] > 0
+    return sent
+
+
+async def _send_account_private_post(update, context, chat_id: int, source_chat_id: int, msg_id: int,
+                                     *, internal_id: Optional[str] = None, status=None) -> bool:
+    """Owner-only Telethon fallback for a single t.me/c/ post. Returns True if something was sent."""
+    msg = update.message
+    if status is None and msg:
+        status = await msg.reply_text("⏳ Mengambil post melalui akaun…")
+    elif status is not None:
+        with contextlib.suppress(TelegramError):
+            await status.edit_text("⏳ Mengambil post melalui akaun…")
+    tmpdir = Path(tempfile.mkdtemp(prefix="tgaccount_"))
+    try:
+        async with user_session.connected_client() as client:
+            post = await user_session.fetch_with_flood_retry(client, source_chat_id, msg_id, tmpdir)
+        ok = await _send_account_post(context, chat_id, post, tmpdir)
+        label = f"t.me/c/{internal_id or '?'}/{msg_id}"
+        if ok:
+            if status is not None:
+                with contextlib.suppress(TelegramError):
+                    await status.edit_text(f"✅ Post {label} diambil melalui akaun.")
+            return True
+        if status is not None:
+            with contextlib.suppress(TelegramError):
+                await status.edit_text(tlink.MSG["empty"])
+        return False
+    except user_session.ProtectedContent:
+        if status is not None:
+            await status.edit_text(tlink.MSG["protected"])
+        elif msg:
+            await msg.reply_text(tlink.MSG["protected"])
+        return False
+    except user_session.MessageMissing:
+        if status is not None:
+            await status.edit_text(tlink.MSG["missing"])
+        elif msg:
+            await msg.reply_text(tlink.MSG["missing"])
+        return False
+    except user_session.FileTooLarge:
+        if status is not None:
+            await status.edit_text(user_session.MSG["too_large"])
+        elif msg:
+            await msg.reply_text(user_session.MSG["too_large"])
+        return False
+    except DiskFull as exc:
+        text = str(exc)
+        if status is not None:
+            await status.edit_text(text)
+        elif msg:
+            await msg.reply_text(text)
+        return False
+    except user_session.AccountAccessError:
+        if status is not None:
+            await status.edit_text(user_session.MSG["account_no_access"])
+        elif msg:
+            await msg.reply_text(user_session.MSG["account_no_access"])
+        return False
+    except Exception as exc:  # noqa: BLE001
+        logger.info("account fallback failed (%s)", type(exc).__name__)
+        text = "⚠️ Gagal mengambil post melalui akaun."
+        if status is not None:
+            await status.edit_text(text)
+        elif msg:
+            await msg.reply_text(text)
+        return False
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 async def handle_post_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Fetch a public t.me post via web preview, or copy a private t.me/c/ post via Bot API."""
     msg = update.message
@@ -1034,25 +1128,40 @@ async def handle_post_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
     if link.is_private:
         err = await _inspect_private_source(context.bot, link.chat_id)
-        if err:
+        if err == tlink.MSG["protected"]:
             await msg.reply_text(err)
             return
-        status = await msg.reply_text("⏳ Menyalin post peribadi…")
-        kind, exc = await _copy_private_or_reason(context.bot, chat_id, link.chat_id, link.msg_id)
-        if kind == "ok":
-            await status.edit_text(f"✅ Post t.me/c/{link.internal_id}/{link.msg_id} disalin.")
+        status = None
+        if err is None:
+            status = await msg.reply_text("⏳ Menyalin post peribadi…")
+            kind, exc = await _copy_private_or_reason(context.bot, chat_id, link.chat_id, link.msg_id)
+            if kind == "ok":
+                await status.edit_text(f"✅ Post t.me/c/{link.internal_id}/{link.msg_id} disalin.")
+                return
+            if kind == "protected":
+                await status.edit_text(tlink.MSG["protected"])
+                return
+            if kind == "missing":
+                await status.edit_text(tlink.MSG["missing"])
+                return
+            if kind != "inaccessible":
+                logger.warning("private copy failed: %s", exc)
+                await status.edit_text(f"⚠️ Gagal salin post: {exc}")
+                return
+        elif err != tlink.MSG["private_inaccessible"]:
+            await msg.reply_text(err)
             return
-        if kind == "protected":
-            await status.edit_text(tlink.MSG["protected"])
+        if user_session.can_fallback(update):
+            await _send_account_private_post(
+                update, context, chat_id, link.chat_id, link.msg_id,
+                internal_id=link.internal_id, status=status,
+            )
             return
-        if kind == "inaccessible":
-            await status.edit_text(tlink.MSG["private_inaccessible"])
-            return
-        if kind == "missing":
-            await status.edit_text(tlink.MSG["missing"])
-            return
-        logger.warning("private copy failed: %s", exc)
-        await status.edit_text(f"⚠️ Gagal salin post: {exc}")
+        hint = user_session.inaccessible_hint(update)
+        if status is not None:
+            await status.edit_text(hint)
+        else:
+            await msg.reply_text(hint)
         return
     if await _chat_is_protected(context.bot, link.username):
         await msg.reply_text(tlink.MSG["protected"])
@@ -1126,6 +1235,36 @@ async def _batch_edit(bot, b: dict, state: str, kb: Optional[InlineKeyboardMarku
             logger.warning("batch progress edit failed: %s", exc)
 
 
+
+async def _batch_account_one(ctx, b: dict, mid: int):
+    """Fetch one private batch post via the user account. Returns (ok, stop_reason)."""
+    tmpdir = Path(tempfile.mkdtemp(prefix="tgaccount_"))
+    try:
+        async with user_session.connected_client() as client:
+            post = await user_session.fetch_with_flood_retry(client, b["source_chat_id"], mid, tmpdir)
+        ok = await _send_account_post(ctx, b["chat_id"], post, tmpdir)
+        return ok, None
+    except user_session.ProtectedContent:
+        return False, "protected"
+    except user_session.MessageMissing:
+        return False, None
+    except user_session.FileTooLarge:
+        with contextlib.suppress(TelegramError):
+            await ctx.bot.send_message(b["chat_id"], user_session.MSG["too_large"])
+        return False, None
+    except DiskFull as exc:
+        with contextlib.suppress(TelegramError):
+            await ctx.bot.send_message(b["chat_id"], str(exc))
+        return False, None
+    except user_session.AccountAccessError:
+        return False, "account_no_access"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("batch account fetch #%s failed: %s", mid, type(exc).__name__)
+        return False, None
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def _start_batch_task(app: Application, uid: str) -> None:
     t = _BATCH_TASKS.get(uid)
     if t and not t.done():
@@ -1150,7 +1289,7 @@ async def _run_batch(app: Application, uid: str) -> None:
                 ok = False
                 stop_reason = None
                 try:
-                    if b.get("source_chat_id"):
+                    if b.get("source_chat_id") and not b.get("via_account"):
                         kind, exc = await _copy_private_or_reason(
                             bot, b["chat_id"], b["source_chat_id"], mid)
                         if kind == "ok":
@@ -1158,12 +1297,23 @@ async def _run_batch(app: Application, uid: str) -> None:
                         elif kind == "protected":
                             stop_reason = "protected"
                         elif kind == "inaccessible":
-                            stop_reason = "inaccessible"
+                            if (b.get("owner_id") == user_session.OWNER_ID
+                                    and user_session.has_session()):
+                                b["via_account"] = True
+                                _save_batches()
+                            else:
+                                stop_reason = "inaccessible"
                         elif kind == "missing":
                             ok = False
                         else:
                             logger.warning("batch private copy #%s failed: %s", mid, exc)
-                    else:
+                    if b.get("source_chat_id") and b.get("via_account") and not ok and not stop_reason:
+                        acc_ok, acc_stop = await _batch_account_one(ctx, b, mid)
+                        if acc_stop:
+                            stop_reason = acc_stop
+                        else:
+                            ok = acc_ok
+                    elif not b.get("source_chat_id"):
                         link = tlink.PostLink(username=b["username"], msg_id=mid, single=True)
                         pc = await _fetch_post(client, link)
                         if not pc.error:
@@ -1178,7 +1328,12 @@ async def _run_batch(app: Application, uid: str) -> None:
                 if stop_reason:
                     BATCHES.pop(uid, None)
                     _save_batches()
-                    msg = tlink.MSG["protected"] if stop_reason == "protected" else tlink.MSG["private_inaccessible"]
+                    if stop_reason == "protected":
+                        msg = tlink.MSG["protected"]
+                    elif stop_reason == "account_no_access":
+                        msg = user_session.MSG["account_no_access"]
+                    else:
+                        msg = tlink.MSG["private_inaccessible"]
                     await _batch_edit(bot, b, "⏹ Dihentikan", None)
                     await bot.send_message(
                         b["chat_id"],
@@ -1192,7 +1347,10 @@ async def _run_batch(app: Application, uid: str) -> None:
                 if since >= PROGRESS_EVERY and b.get("status") == "running":
                     since = 0
                     await _batch_edit(bot, b, "▶️ Berjalan", _batch_kb(uid, False))
-                await asyncio.sleep(0.3 if not ok else 0.5)
+                if b.get("via_account"):
+                    await asyncio.sleep(user_session.ACCOUNT_BATCH_PAUSE)
+                else:
+                    await asyncio.sleep(0.3 if not ok else 0.5)
         b = BATCHES.pop(uid, None)
         _save_batches()
         if b:
@@ -1212,16 +1370,27 @@ async def _start_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, rng: 
     if uid in BATCHES:
         await msg.reply_text(tlink.MSG["batch_busy"])
         return
+    via_account = False
     if rng.is_private:
         err = await _inspect_private_source(context.bot, rng.chat_id)
-        if err:
+        if err == tlink.MSG["protected"]:
+            await msg.reply_text(err)
+            return
+        if err == tlink.MSG["private_inaccessible"]:
+            if user_session.can_fallback(update):
+                via_account = True
+            else:
+                await msg.reply_text(user_session.inaccessible_hint(update))
+                return
+        elif err:
             await msg.reply_text(err)
             return
     elif await _chat_is_protected(context.bot, rng.username):
         await msg.reply_text(tlink.MSG["protected"])
         return
     b = {"chat_id": update.effective_chat.id, "username": rng.username, "start": rng.start,
-         "end": rng.end, "next": rng.start, "sent": 0, "skipped": 0, "status": "running"}
+         "end": rng.end, "next": rng.start, "sent": 0, "skipped": 0, "status": "running",
+         "via_account": via_account, "owner_id": update.effective_user.id}
     if rng.is_private:
         b["source_chat_id"] = rng.chat_id
         b["internal_id"] = rng.internal_id
@@ -1287,6 +1456,24 @@ def _cmd_action(action: str):
     return _h
 
 
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await user_session.cmd_batal_login(update, context):
+        return
+    await _cmd_action("stop")(update, context)
+
+
+async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await user_session.cmd_login(update, context)
+
+
+async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await user_session.cmd_logout(update, context)
+
+
+async def cmd_akaun(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await user_session.cmd_akaun(update, context)
+
+
 async def cmd_batch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         rng = tlink.parse_batch(update.message.text or "")
@@ -1324,7 +1511,7 @@ def _sweep_stale(max_age_s: int = 6 * 3600) -> None:
     import time
     now = time.time()
     tmp = Path(tempfile.gettempdir())
-    for d in [*tmp.glob("tgextract_*"), *tmp.glob("tgvoice_*")]:
+    for d in [*tmp.glob("tgextract_*"), *tmp.glob("tgvoice_*"), *tmp.glob("tgaccount_*")]:
         try:
             if now - d.stat().st_mtime > max_age_s:
                 shutil.rmtree(d, ignore_errors=True)
@@ -1440,7 +1627,7 @@ async def dedupe_updates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 def is_busy() -> dict:
     tmp = Path(tempfile.gettempdir())
-    jobs = len([*tmp.glob("tgextract_*"), *tmp.glob("tgvoice_*")])
+    jobs = len([*tmp.glob("tgextract_*"), *tmp.glob("tgvoice_*"), *tmp.glob("tgaccount_*")])
     batches = sum(1 for t in _BATCH_TASKS.values() if not t.done())
     return {"busy": bool(jobs or batches), "jobs": jobs, "batches": batches}
 
@@ -1477,7 +1664,7 @@ def export_state() -> dict:
         acc = json.loads(access.ACCESS_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         acc = None
-    return {"access": acc, "batches": BATCHES}
+    return {"access": acc, "batches": BATCHES, "user_session": user_session.export_for_sync()}
 
 
 async def _serve_container(app: Application, port: int) -> None:
@@ -1565,7 +1752,11 @@ def main() -> None:
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("izin", cmd_izin))
     app.add_handler(CommandHandler("batch", cmd_batch))
-    app.add_handler(CommandHandler("cancel", _cmd_action("stop")))
+    app.add_handler(CommandHandler("login", cmd_login))
+    app.add_handler(CommandHandler("logout", cmd_logout))
+    app.add_handler(CommandHandler("akaun", cmd_akaun))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("batal", cmd_cancel))
     app.add_handler(CommandHandler("pause", _cmd_action("pause")))
     app.add_handler(CommandHandler("sambung", _cmd_action("resume")))
     app.add_handler(CallbackQueryHandler(on_batch_button, pattern=r"^b:"))
