@@ -70,6 +70,9 @@ export class AmoiiContainer extends DurableObject {
           TELEGRAM_API_ID: this.env.TELEGRAM_API_ID,
           TELEGRAM_API_HASH: this.env.TELEGRAM_API_HASH,
           AMOII_INTERNAL_SECRET: this.env.INTERNAL_SECRET,
+          // save-restrict (optional): MongoDB for persistent user sessions/settings
+          DB_URI: this.env.DB_URI || "",
+          DB_NAME: this.env.DB_NAME || "",
           AMOII_HTTP_PORT: String(PORT),
           ACCESS_JSON_B64: b64(access),
           BATCHES_JSON_B64: b64(batches),

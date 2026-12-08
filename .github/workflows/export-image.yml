@@ -1,0 +1,23 @@
+name: export-image
+# Builds the container image and uploads it as an artifact (docker-archive tarball)
+# so it can be pushed to registry.cloudflare.com from a box without Docker.
+on:
+  push:
+    branches: [cf-deploy-saverestrict]
+  workflow_dispatch:
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image (linux/amd64)
+        run: docker build --platform linux/amd64 -t amoii:cf .
+      - name: Save image
+        run: docker save amoii:cf | gzip -1 > amoii-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amoii-image
+          path: amoii-image.tar.gz
+          retention-days: 3
+          compression-level: 0
