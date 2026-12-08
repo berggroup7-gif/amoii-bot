@@ -91,12 +91,34 @@ telegram-extract-bot/
 - Kredensial: `/workspace/.tg_api_amoiibot.env` (TG_API_ID / TG_API_HASH).
 - Tetapan: `local-api.env` (dibaca oleh `start.sh`; juga memulakan pelayan).
 - Muat turun: tiada had; muat naik: 2000 MB; fail lebih besar dipecah ~1900 MB.
-- Link post public (`t.me/nama/123`) dan peribadi `t.me/c/<id>/<msg>` (serta julat / 2 link / `/batch`) jika bot ialah ahli/admin dan kandungan tidak dilindungi. Jika bot tiada dalam chat itu, pemilik (`@iambergs`, DM) boleh `/login` akaun Telegram sebagai sandaran. Kandungan dilindungi (Restrict Saving Content) tidak pernah dipintas. Keadaan batch dalam `batches.json`; sesi akaun disulitkan dalam `user_session.enc`.
+- Link post public (`t.me/nama/123`) dan peribadi `t.me/c/<id>/<msg>` (serta julat / 2 link / `/batch`) jika bot ialah ahli/admin dan kandungan tidak dilindungi. Jika bot tiada dalam chat itu, pemilik (`@iambergs`, DM) boleh `/login` akaun Telegram sebagai sandaran. Bot sendiri tidak menyalin kandungan dilindungi (Restrict Saving Content); pengguna yang dibenarkan boleh mengambil post terhad melalui akaun Telegram mereka sendiri selepas `/userlogin` (lihat *Save Restricted* di bawah). Keadaan batch dalam `batches.json`; sesi akaun disulitkan dalam `user_session.enc`.
 
 ### Rollback ke api.telegram.org
 1. `curl -s -X POST "http://127.0.0.1:8081/bot$TELEGRAM_EXTRACT_BOT_TOKEN/logOut"`
 2. `./stop.sh; mv local-api.env local-api.env.off; ./scripts/tgapi-supervisor.sh stop; ./start.sh`
    (cloud API mungkin menolak bot ~10 minit selepas logOut). Fail asal: `*.bak-cloud`.
+
+## Save Restricted (akaun Telegram pengguna sendiri)
+
+Dipindahkan daripada SAVE-RESTRICT-BOT-V2 ke pakej `saverestrict/`. Satu bot, satu token, satu proses: semua update diterima oleh aplikasi python-telegram-bot Amoii; Pyrogram (pyrofork) hanya digunakan sebagai klien MTProto *pengguna* bila diperlukan. Tiada klien bot kedua, tiada Flask keep-alive.
+
+- **Hanya untuk senarai dibenarkan** (`/izin`). Orang lain terus diabaikan tanpa balasan.
+- `/userlogin` (DM) → nombor telefon → kod (dengan jarak, cth `1 2 3 4 5`) → kata laluan 2FA jika ada. `/userlogout` padam sesi. `/login`, `/logout`, `/akaun` pemilik tidak berubah.
+- Selepas `/userlogin`, pautan t.me (public, `t.me/c/…`, `t.me/b/…`, julat `100-120`) diambil melalui akaun pengguna itu sendiri — termasuk post daripada chat yang menyekat simpanan jika akaun itu boleh melihatnya — dan dihantar semula oleh bot. Tanpa sesi, pautan diproses seperti biasa oleh Amoii.
+- `/cancel` membatalkan log masuk / tugasan Save Restricted dahulu, kemudian tugasan Amoii.
+- Tetapan: `/settings`, `/commands`, `/setchat`, `/set_caption` `/see_caption` `/del_caption`, `/set_thumb` `/view_thumb` `/del_thumb` `/thumb_mode`, `/set_del_word` `/rem_del_word`, `/set_repl_word` `/rem_repl_word`. Pemilik: `/users`, `/broadcast`.
+- Data dalam MongoDB (`DB_URI`, koleksi `users`). Sesi pengguna **disulitkan** (Fernet, kunci daripada `AMOII_INTERNAL_SECRET` atau token bot). Jika kunci itu bertukar, pengguna perlu `/userlogin` semula.
+- Tanpa `DB_URI`, bot tetap berjalan; perintah Save Restricted membalas bahawa ciri tidak tersedia.
+- Aliran premium/bayaran (UPI/QR, pelan, had harian) dan `/dblink` tidak dipindahkan.
+
+| Pemboleh ubah | Wajib | Keterangan |
+|---|---|---|
+| `DB_URI` | untuk Save Restricted | Connection string MongoDB Atlas |
+| `DB_NAME` | tidak | Lalai `SaveRestricted2` |
+| `LOG_CHANNEL` | tidak | ID channel log (`-100…`); bot mesti admin di situ |
+| `ERROR_MESSAGE` | tidak | `True` (lalai) tunjuk butiran ralat kepada pengguna, `False` mesej umum |
+
+Token dan kredensial API dikongsi dengan Amoii: `TELEGRAM_EXTRACT_BOT_TOKEN`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` (tiada `BOT_TOKEN`/`API_ID`/`API_HASH` berasingan). Contoh: `.env.example`.
 
 ## Voice note & video bulat
 

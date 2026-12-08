@@ -5,3 +5,6 @@ Pillow>=10
 aiohttp>=3.9
 telethon>=1.36
 cryptography>=42
+pyrofork==2.3.45
+TgCrypto-pyrofork>=1.2.8  # TgCrypto fork with py3.12 wheels (plain TgCrypto needs gcc in python:3.12-slim)
+motor>=3.3,<4
