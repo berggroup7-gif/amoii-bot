@@ -162,8 +162,9 @@ MSG = {
     "invite": "🔒 Link jemputan tidak disokong. Hantar link post public seperti https://t.me/namachannel/123 atau pautan peribadi t.me/c/… (Amoii mesti jadi ahli/admin).",
     "invalid": "⚠️ Link tidak sah. Contoh: https://t.me/namachannel/123 atau https://t.me/c/1234567890/123",
     "protected": (
-        "🔒 Kandungan dilindungi (Restrict Saving Content) tidak disokong. "
-        "Jika group/channel ini milik sendiri, matikan Restrict Saving Content dahulu."
+        "🔒 Kandungan dilindungi (Restrict Saving Content). Bot tidak boleh menyalinnya sendiri. "
+        "Taip /userlogin (DM) untuk log masuk akaun Telegram anda, kemudian hantar semula pautan "
+        "supaya diambil melalui akaun anda."
     ),
     "not_found": "⚠️ Post tidak dijumpai atau tidak tersedia. Untuk pautan public, pastikan post boleh dilihat tanpa log masuk. Untuk t.me/c/…, pastikan mesej masih wujud dan Amoii ada dalam chat itu.",
     "unsupported": "ℹ️ Media post ini (dokumen/audio/fail besar) tidak tersedia dalam pratonton public.",
@@ -272,5 +273,5 @@ MSG.update({
                     "• atau hantar 2 link (pertama & terakhir) dalam satu mesej\n"
                     "Pautan t.me/c/… memerlukan @AmoiibOT sebagai ahli/admin, dan kandungan tidak dilindungi."),
     "batch_busy": "⏳ Anda sudah ada batch yang sedang berjalan. Tekan Stop atau /cancel dahulu.",
-    "batch_protected_stop": "🔒 Batch dihentikan: kandungan dilindungi (Restrict Saving Content) tidak disokong.",
+    "batch_protected_stop": "🔒 Batch dihentikan: kandungan dilindungi (Restrict Saving Content). Taip /userlogin untuk ambil melalui akaun anda.",
 })

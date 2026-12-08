@@ -19,6 +19,8 @@ logger = logging.getLogger("extract-bot")
 HELP_SECTION = strings.HELP_SECTION
 START_NOTE = strings.START_NOTE
 TMP_PREFIX = links.TMP_PREFIX
+SRLink = links.SRLink
+fallback_protected = links.fallback_protected
 
 COMMANDS = {
     "userlogin": login.cmd_userlogin,

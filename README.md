@@ -149,3 +149,10 @@ Aliran: Telegram webhook â†’ Worker `amoii-bot` (`cf/`, semak `secret_token`) â†
 
 Salinan box (`start.sh`/`ensure-running.sh`) ialah sandaran: dimatikan, autostart dimatikan (`AUTOSTART_DISABLED`).
 Untuk revert: padam webhook, kemudian `AMOII_FORCE=1 ./ensure-running.sh`.
+
+
+## Webhook ack, queue and limits (Cloudflare)
+- `POST /telegram` validates the secret token, stores the update durably in the Durable Object (`cf/src/queue.js`, keyed by `update_id`, duplicates ignored) and answers 200 immediately. The Durable Object then feeds the container in order (warm: straight away; cold: from its alarm, retrying until the container is up). Telegram therefore never times out on a cold start (which can take ~3 min). The container also ignores an `update_id` it has already seen.
+- Uploads stream from disk (`upload.py`, `InputFile(read_file_handle=False)`) instead of loading the whole file into memory. Save Restricted runs one job per user and at most `SR_MAX_JOBS` (default 2) at a time; extra jobs wait ("Dalam giliran"), `/cancel` works while waiting. Downloads check free disk first; temp dirs are removed after each post.
+- Container size: 0.25 vCPU, 2 GiB RAM, 8 GB disk (`INSTANCE` in `cf/src/index.js`).
+- Protected content (Restrict Saving Content) that the bot cannot copy is fetched through the user's own `/userlogin` session (single link, range, two links, `/batch`, and running batches). Without a session the bot says to run `/userlogin`.

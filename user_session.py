@@ -219,10 +219,10 @@ MSG = {
         "Pilihan:\n"
         "• Masukkan @AmoiibOT sebagai ahli atau admin, ATAU\n"
         "• Taip /login dalam DM ini supaya Amoii guna akaun anda sebagai sandaran.\n\n"
-        "Kandungan dilindungi (Restrict Saving Content) tetap tidak disokong."
+        "Kandungan dilindungi (Restrict Saving Content): taip /userlogin untuk ambil melalui akaun anda sendiri."
     ),
     "protected": (
-        "🔒 Kandungan dilindungi (Restrict Saving Content) tidak disokong. "
+        "🔒 Kandungan dilindungi (Restrict Saving Content). Taip /userlogin (DM) untuk ambil melalui akaun anda sendiri. "
         "Jika group/channel ini milik sendiri, matikan Restrict Saving Content dahulu."
     ),
     "ask_phone": (
@@ -245,7 +245,7 @@ MSG = {
     ),
     "login_ok": "Log masuk berjaya. Akaun: {name} ({phone}).\n\n"
     "Kini Amoii boleh muat turun pautan t.me/c/… sebagai sandaran jika bot tiada "
-    "dalam group/channel itu. Kandungan dilindungi tetap tidak disokong.",
+    "dalam group/channel itu. Untuk kandungan dilindungi, taip /userlogin.",
     "login_cancel": "Log masuk dibatalkan. Tiada sesi disimpan.",
     "already_in": "Akaun Telegram sudah log masuk. Taip /akaun untuk status, atau /logout untuk keluar.",
     "in_progress": "Log masuk sedang berjalan. Teruskan langkah semasa, atau taip /batal untuk mula semula.",
