@@ -253,8 +253,9 @@ export class AmoiiContainer extends DurableObject {
     if (running && (await this.ready())) {
       try { busy = await (await this.cfetch("/busy")).json(); } catch { /* ignore */ }
     }
+    const queued = (await this.ctx.storage.list({ prefix: "q:" })).size;
     return {
-      running, busy, hasSession: !!(await this.ctx.storage.get("session")),
+      running, busy, queued, hasSession: !!(await this.ctx.storage.get("session")),
       sessionSavedAt: await this.ctx.storage.get("sessionSavedAt"),
       startedAt: await this.ctx.storage.get("startedAt"),
       lastActivity: await this.ctx.storage.get("lastActivity"),
