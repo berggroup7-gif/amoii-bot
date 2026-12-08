@@ -15,6 +15,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 COPY *.py ./
+COPY saverestrict/ ./saverestrict/
 COPY deploy/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh && mkdir -p /app/bin \
  && ln -sf /usr/bin/7zz /app/bin/7zz && ln -sf /usr/bin/7zz /app/bin/7z && ln -sf /usr/bin/unrar /app/bin/unrar \

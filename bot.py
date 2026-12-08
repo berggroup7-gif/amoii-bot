@@ -34,6 +34,7 @@ from telegram.request import HTTPXRequest
 import httpx
 
 import access
+import saverestrict
 import media as mediamod
 import tlink
 import user_session
@@ -131,7 +132,7 @@ ZIP · RAR · 7z · TAR · TAR.GZ/TGZ · TAR.BZ2 · TAR.XZ · GZ
 • Atau /batch <link pertama> <link terakhir>
 • Kawal: butang ⏸ Pause / ▶️ Sambung / ⏹ Stop, atau /pause, /sambung, /cancel
 
-_Kandungan dilindungi (Restrict Saving Content) tidak disokong. Jika group/channel milik sendiri, matikan sekatan itu dahulu. Untuk t.me/c/…, masukkan @AmoiibOT sebagai ahli/admin, atau (pemilik, DM) taip /login._
+_Kandungan dilindungi (Restrict Saving Content) tidak disalin oleh bot. Untuk mengambilnya melalui akaun Telegram anda sendiri, taip /userlogin (DM). Untuk t.me/c/…, masukkan @AmoiibOT sebagai ahli/admin, atau (pemilik, DM) taip /login._
 
 Taip /help untuk maklumat had & tip.
 """
@@ -155,7 +156,7 @@ def _help_text() -> str:
 • Public: https://t.me/namachannel/123
 • Peribadi: https://t.me/c/1234567890/123 (dan julat / 2 link / /batch)
 • @AmoiibOT sebagai ahli/admin, *atau* (pemilik, DM) `/login` akaun jika bot tiada dalam chat
-• Kandungan dilindungi (Restrict Saving Content) *tidak* disokong — matikan sekatan itu dahulu jika milik sendiri
+• Kandungan dilindungi (Restrict Saving Content): bot tidak menyalinnya; guna /userlogin untuk ambil melalui akaun anda sendiri
 
 *Perintah:*
 /start — mula
@@ -234,11 +235,13 @@ async def cmd_izin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(START_TEXT, parse_mode="Markdown")
+        await update.message.reply_text(saverestrict.START_NOTE)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(_help_text(), parse_mode="Markdown")
+        await update.message.reply_text(saverestrict.HELP_SECTION, disable_web_page_preview=True)
 
 
 def _pending(context: ContextTypes.DEFAULT_TYPE) -> dict:
@@ -813,11 +816,16 @@ async def handle_password_text(
     user = update.effective_user
     if not user:
         return
+    if await saverestrict.handle_text(update, context):
+        return
     if await user_session.handle_login_text(update, context):
         return
     pending = _pending(context)
     job = pending.get(user.id)
     if not job:
+        # Save Restricted: t.me links go through the user's own session when they have one
+        if await saverestrict.try_handle_link(update, context):
+            return
         if tlink.find_link(msg.text) and update.effective_chat.type == "private":
             try:
                 rng = tlink.parse_batch(msg.text)
@@ -1457,6 +1465,8 @@ def _cmd_action(action: str):
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await saverestrict.cancel(update, context):
+        return
     if await user_session.cmd_batal_login(update, context):
         return
     await _cmd_action("stop")(update, context)
@@ -1487,6 +1497,7 @@ async def cmd_batch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _post_init(app: Application) -> None:
+    saverestrict.start_background(app)  # an unreachable DB must not delay start-up
     _load_batches()
     for uid, b in list(BATCHES.items()):
         if b.get("status") == "running":
@@ -1511,7 +1522,8 @@ def _sweep_stale(max_age_s: int = 6 * 3600) -> None:
     import time
     now = time.time()
     tmp = Path(tempfile.gettempdir())
-    for d in [*tmp.glob("tgextract_*"), *tmp.glob("tgvoice_*"), *tmp.glob("tgaccount_*")]:
+    for d in [*tmp.glob("tgextract_*"), *tmp.glob("tgvoice_*"), *tmp.glob("tgaccount_*"),
+              *tmp.glob(saverestrict.TMP_PREFIX + "*")]:
         try:
             if now - d.stat().st_mtime > max_age_s:
                 shutil.rmtree(d, ignore_errors=True)
@@ -1627,8 +1639,9 @@ async def dedupe_updates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 def is_busy() -> dict:
     tmp = Path(tempfile.gettempdir())
-    jobs = len([*tmp.glob("tgextract_*"), *tmp.glob("tgvoice_*"), *tmp.glob("tgaccount_*")])
-    batches = sum(1 for t in _BATCH_TASKS.values() if not t.done())
+    jobs = len([*tmp.glob("tgextract_*"), *tmp.glob("tgvoice_*"), *tmp.glob("tgaccount_*"),
+                *tmp.glob(saverestrict.TMP_PREFIX + "*")])
+    batches = sum(1 for t in _BATCH_TASKS.values() if not t.done()) + saverestrict.busy_count()
     return {"busy": bool(jobs or batches), "jobs": jobs, "batches": batches}
 
 
@@ -1741,11 +1754,8 @@ async def _run_container_mode(app: Application, port: int) -> None:
         await app.stop()
 
 
-def main() -> None:
-    token = _token()
-    app = _build_application(token)
-    port = int(os.environ.get("AMOII_HTTP_PORT", "0") or 0)
-    if port:
+def register_handlers(app: Application, *, container: bool = False) -> None:
+    if container:
         app.add_handler(TypeHandler(Update, dedupe_updates), group=-2)
     app.add_handler(TypeHandler(Update, gate_access), group=-1)
     app.add_handler(CommandHandler("start", cmd_start))
@@ -1760,12 +1770,20 @@ def main() -> None:
     app.add_handler(CommandHandler("pause", _cmd_action("pause")))
     app.add_handler(CommandHandler("sambung", _cmd_action("resume")))
     app.add_handler(CallbackQueryHandler(on_batch_button, pattern=r"^b:"))
+    saverestrict.register(app, send_items=_send_items)
     app.add_handler(MessageHandler(filters.AUDIO, handle_audio))
     app.add_handler(MessageHandler(filters.VIDEO, handle_video))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_password_text)
     )
+
+
+def main() -> None:
+    token = _token()
+    app = _build_application(token)
+    port = int(os.environ.get("AMOII_HTTP_PORT", "0") or 0)
+    register_handlers(app, container=bool(port))
     _sweep_stale()
     if app.job_queue is not None:
         app.job_queue.run_repeating(_sweep_job, interval=1800, first=1800)
