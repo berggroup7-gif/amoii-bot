@@ -13,8 +13,9 @@ class_name = "AmoiiContainer"
 scheduling_policy = "durable_object"
 
 [containers.images.amoii]
-dockerfile = "../Dockerfile"
-build_context = ".."
+# Pre-built image (built by CI workflow export-image, pushed with crane; no local Docker needed).
+# To build locally instead: dockerfile = "../Dockerfile" / build_context = ".."
+image = "registry.cloudflare.com/a83cade202c87784bf31a5627c916f44/amoii-bot-amoiicontainer-amoii@sha256:4e223385d7d86f66a3c3b38c4cb56b23ec10a91dd6bb573cec567e494e9ad1ae"
 
 [[durable_objects.bindings]]
 name = "AMOII"
