@@ -2,6 +2,8 @@ name: docker-build
 on:
   push:
     branches: [master]
+  pull_request:
+    branches: [master]
   workflow_dispatch:
 jobs:
   build:
@@ -18,7 +20,17 @@ jobs:
             /opt/tgapi/lib/ld-musl-x86_64.so.1 --library-path /opt/tgapi/lib:/opt/tgapi/usrlib /opt/tgapi/telegram-bot-api --help | head -3
             ffmpeg -hide_banner -encoders 2>/dev/null | grep -E "libopus|libx264"
             7zz | head -2; unrar | head -2 || true
-            cd /app && for t in test_voice.py test_videonote.py test_voice_handler.py test_extract.py test_access.py test_saverestrict.py; do echo "== $t"; python $t; done
+            cd /app && for t in test_voice.py test_videonote.py test_voice_handler.py test_extract.py test_access.py test_saverestrict.py test_upload_stream.py test_batch.py test_private_link.py test_user_session.py test_tlink.py test_container_mode.py test_local_mode.py test_media.py; do echo "== $t"; python $t; done
             mkdir -p /tmp/d /tmp/t; ( /opt/tgapi/lib/ld-musl-x86_64.so.1 --library-path /opt/tgapi/lib:/opt/tgapi/usrlib /opt/tgapi/telegram-bot-api --local --api-id=1 --api-hash=00000000000000000000000000000000 --http-port=8081 --dir=/tmp/d --temp-dir=/tmp/t & ) ; sleep 3
             curl -s -o /dev/null -w "local api http %{http_code}\n" http://127.0.0.1:8081/
           '
+  worker-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Worker unit tests (queue, Durable Object drain)
+        run: cd cf && npm ci --no-audit --no-fund && npm test

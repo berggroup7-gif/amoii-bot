@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --import ./test/support/register.mjs --test test/*.test.js"
   },
   "devDependencies": {
     "wrangler": "^4.50.0"

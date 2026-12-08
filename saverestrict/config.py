@@ -33,3 +33,11 @@ def log_channel() -> int:
 def error_message() -> bool:
     """True: show error details to users; False: generic message only."""
     return os.environ.get("ERROR_MESSAGE", "True").strip().lower() == "true"
+
+
+def max_jobs() -> int:
+    """Global cap on concurrent Save Restricted jobs (memory/disk safety on the small container)."""
+    try:
+        return max(1, int(os.environ.get("SR_MAX_JOBS", "2") or 2))
+    except ValueError:
+        return 2

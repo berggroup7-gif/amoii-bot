@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import json
 import logging
@@ -35,6 +36,7 @@ import httpx
 
 import access
 import saverestrict
+from upload import input_file, open_upload
 import media as mediamod
 import tlink
 import user_session
@@ -424,9 +426,9 @@ async def _handle_audio_to_voice(update: Update, context: ContextTypes.DEFAULT_T
             async def _do(part=part, cap=cap, dur=dur):
                 with contextlib.suppress(TelegramError):
                     await context.bot.send_chat_action(chat.id, ChatAction.RECORD_VOICE)
-                with open(part, "rb") as fh:
+                with open_upload(part) as up:
                     kw = {"duration": dur} if dur else {}
-                    await context.bot.send_voice(chat_id=chat.id, voice=InputFile(fh, filename=part.name),
+                    await context.bot.send_voice(chat_id=chat.id, voice=up,
                                                  caption=cap, **kw, **_timeouts())
             await _send_with_retry(_do, label=f"send_voice:{part.name}")
         with contextlib.suppress(TelegramError):
@@ -494,9 +496,9 @@ async def _handle_video_to_note(update: Update, context: ContextTypes.DEFAULT_TY
             async def _do(part=part, pdur=pdur):
                 with contextlib.suppress(TelegramError):
                     await context.bot.send_chat_action(chat.id, ChatAction.RECORD_VIDEO_NOTE)
-                with open(part, "rb") as fh:
+                with open_upload(part) as up:
                     kw = {"duration": min(pdur, 60)} if pdur else {}
-                    await context.bot.send_video_note(chat_id=chat.id, video_note=InputFile(fh, filename=part.name),
+                    await context.bot.send_video_note(chat_id=chat.id, video_note=up,
                                                       length=vnmod.SIZE, **kw, **_timeouts())
             await _send_with_retry(_do, label=f"send_video_note:{part.name}")
         n = len(parts)
@@ -621,10 +623,10 @@ async def _send_one_document(
 
     async def _do():
         await context.bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
-        with open(path, "rb") as fh:
+        with open_upload(path) as up:
             await context.bot.send_document(
                 chat_id=chat_id,
-                document=InputFile(fh, filename=path.name),
+                document=up,
                 caption=caption[:1024],
                 write_timeout=write_to,
                 read_timeout=write_to,
@@ -665,8 +667,7 @@ async def _send_as_media(context, chat_id: int, path: Path, kind: str, caption: 
     async def _do():
         with contextlib.suppress(TelegramError):
             await context.bot.send_chat_action(chat_id, _ACTION.get(kind, ChatAction.UPLOAD_DOCUMENT))
-        with open(path, "rb") as fh:
-            f = InputFile(fh, filename=path.name)
+        with open_upload(path) as f:
             if kind == "photo":
                 await context.bot.send_photo(chat_id=chat_id, photo=f, caption=cap, **_timeouts())
             elif kind == "video":
@@ -730,7 +731,7 @@ async def _send_media_group(context, chat_id: int, group: list) -> int:
             with contextlib.ExitStack() as stack:
                 items = []
                 for path, caption, kind in group:
-                    f = InputFile(stack.enter_context(open(path, "rb")), filename=Path(path).name)
+                    f = input_file(stack, path, attach=True)
                     cap = caption[:1024]
                     if kind == "photo":
                         items.append(InputMediaPhoto(media=f, caption=cap))
@@ -1083,10 +1084,10 @@ async def _send_account_private_post(update, context, chat_id: int, source_chat_
                 await status.edit_text(tlink.MSG["empty"])
         return False
     except user_session.ProtectedContent:
-        if status is not None:
-            await status.edit_text(tlink.MSG["protected"])
-        elif msg:
-            await msg.reply_text(tlink.MSG["protected"])
+        await _protected_to_saverestrict(context.bot, update.effective_user.id, chat_id,
+                                         chat=source_chat_id, first=msg_id, last=msg_id,
+                                         ref=f"t.me/c/{internal_id or source_chat_id}",
+                                         reply=msg.reply_text if msg else None, status=status)
         return False
     except user_session.MessageMissing:
         if status is not None:
@@ -1125,6 +1126,37 @@ async def _send_account_private_post(update, context, chat_id: int, source_chat_
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+async def _protected_to_saverestrict(bot, user_id: int, chat_id: int, *, chat, first: int, last: int, ref: str,
+                                     reply=None, status=None) -> None:
+    """Protected content (bot cannot copy it): fetch it through the user's own Save Restricted session
+    (/userlogin). Without a session the user is told to run /userlogin."""
+    async def _say(text: str) -> None:
+        if status is not None:
+            try:
+                await status.edit_text(text)
+                return
+            except TelegramError:
+                pass
+        if reply is not None:
+            await reply(text)
+        else:
+            await bot.send_message(chat_id, text)
+
+    link = saverestrict.SRLink(chat=chat, first=first, last=last, ref=ref)
+    try:
+        res = await saverestrict.fallback_protected(bot, user_id, chat_id, link, reply)
+    except Exception:  # noqa: BLE001
+        logger.exception("protected fallback failed")
+        res = "unavailable"
+    if res == "busy":
+        await _say(saverestrict.strings.TASK_BUSY)
+    elif res in ("nosession", "unavailable"):
+        await _say(tlink.MSG["protected"])
+    elif status is not None:
+        with contextlib.suppress(TelegramError):
+            await status.delete()
+
+
 async def handle_post_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Fetch a public t.me post via web preview, or copy a private t.me/c/ post via Bot API."""
     msg = update.message
@@ -1137,7 +1169,9 @@ async def handle_post_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if link.is_private:
         err = await _inspect_private_source(context.bot, link.chat_id)
         if err == tlink.MSG["protected"]:
-            await msg.reply_text(err)
+            await _protected_to_saverestrict(context.bot, update.effective_user.id, chat_id,
+                                             chat=link.chat_id, first=link.msg_id, last=link.msg_id,
+                                             ref=f"t.me/c/{link.internal_id}", reply=msg.reply_text)
             return
         status = None
         if err is None:
@@ -1147,7 +1181,10 @@ async def handle_post_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 await status.edit_text(f"✅ Post t.me/c/{link.internal_id}/{link.msg_id} disalin.")
                 return
             if kind == "protected":
-                await status.edit_text(tlink.MSG["protected"])
+                await _protected_to_saverestrict(context.bot, update.effective_user.id, chat_id,
+                                                 chat=link.chat_id, first=link.msg_id, last=link.msg_id,
+                                                 ref=f"t.me/c/{link.internal_id}", reply=msg.reply_text,
+                                                 status=status)
                 return
             if kind == "missing":
                 await status.edit_text(tlink.MSG["missing"])
@@ -1172,7 +1209,9 @@ async def handle_post_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await msg.reply_text(hint)
         return
     if await _chat_is_protected(context.bot, link.username):
-        await msg.reply_text(tlink.MSG["protected"])
+        await _protected_to_saverestrict(context.bot, update.effective_user.id, chat_id,
+                                         chat=link.username, first=link.msg_id, last=link.msg_id,
+                                         ref=f"t.me/{link.username}", reply=msg.reply_text)
         return
     status = await msg.reply_text("⏳ Mengambil post public…")
     try:
@@ -1333,6 +1372,16 @@ async def _run_batch(app: Application, uid: str) -> None:
                 b = BATCHES.get(uid)
                 if not b:
                     return
+                if stop_reason == "protected":
+                    # protected content: continue (from this post) through the owner's Save Restricted session
+                    owner = int(b.get("owner_id") or b["chat_id"])
+                    sr_chat = b["source_chat_id"] if b.get("source_chat_id") else b["username"]
+                    BATCHES.pop(uid, None)
+                    _save_batches()
+                    await _batch_edit(bot, b, "↪️ Beralih ke akaun anda (Save Restricted)", None)
+                    await _protected_to_saverestrict(bot, owner, b["chat_id"], chat=sr_chat, first=mid, last=b["end"],
+                                                     ref=_batch_source_label(b))
+                    return
                 if stop_reason:
                     BATCHES.pop(uid, None)
                     _save_batches()
@@ -1379,10 +1428,13 @@ async def _start_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, rng: 
         await msg.reply_text(tlink.MSG["batch_busy"])
         return
     via_account = False
+    uid_int = update.effective_user.id
     if rng.is_private:
         err = await _inspect_private_source(context.bot, rng.chat_id)
         if err == tlink.MSG["protected"]:
-            await msg.reply_text(err)
+            await _protected_to_saverestrict(context.bot, uid_int, update.effective_chat.id,
+                                             chat=rng.chat_id, first=rng.start, last=rng.end,
+                                             ref=f"t.me/c/{rng.internal_id}", reply=msg.reply_text)
             return
         if err == tlink.MSG["private_inaccessible"]:
             if user_session.can_fallback(update):
@@ -1394,7 +1446,9 @@ async def _start_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, rng: 
             await msg.reply_text(err)
             return
     elif await _chat_is_protected(context.bot, rng.username):
-        await msg.reply_text(tlink.MSG["protected"])
+        await _protected_to_saverestrict(context.bot, uid_int, update.effective_chat.id,
+                                         chat=rng.username, first=rng.start, last=rng.end,
+                                         ref=f"t.me/{rng.username}", reply=msg.reply_text)
         return
     b = {"chat_id": update.effective_chat.id, "username": rng.username, "start": rng.start,
          "end": rng.end, "next": rng.start, "sent": 0, "skipped": 0, "status": "running",
@@ -1485,6 +1539,9 @@ async def cmd_akaun(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_batch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # users with a Save Restricted session: the whole range goes through their own account
+    if await saverestrict.try_handle_link(update, context):
+        return
     try:
         rng = tlink.parse_batch(update.message.text or "")
     except tlink.LinkError as exc:
@@ -1680,6 +1737,9 @@ def export_state() -> dict:
     return {"access": acc, "batches": BATCHES, "user_session": user_session.export_for_sync()}
 
 
+_SEEN_UPDATES: "collections.OrderedDict[int, None]" = collections.OrderedDict()
+
+
 async def _serve_container(app: Application, port: int) -> None:
     from aiohttp import web
 
@@ -1697,6 +1757,11 @@ async def _serve_container(app: Application, port: int) -> None:
         except Exception:  # noqa: BLE001
             return web.json_response({"ok": False, "error": "bad update"}, status=400)
         if upd is not None:
+            if upd.update_id in _SEEN_UPDATES:  # Worker retry after a lost ack: never process twice
+                return web.json_response({"ok": True, "duplicate": True})
+            _SEEN_UPDATES[upd.update_id] = None
+            while len(_SEEN_UPDATES) > 2000:
+                _SEEN_UPDATES.popitem(last=False)
             await app.update_queue.put(upd)
         return web.json_response({"ok": True})
 

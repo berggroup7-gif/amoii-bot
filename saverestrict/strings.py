@@ -56,6 +56,7 @@ LOGOUT_OK = "✅ Log keluar. Sesi Save Restricted anda telah dipadam."
 LOGOUT_NONE = "Anda belum log masuk (/userlogin)."
 
 TASK_BUSY = "⚠️ Satu tugasan sedang berjalan. Tunggu sehingga siap atau taip /cancel."
+QUEUED = "⏳ Dalam giliran: {n} tugasan lain sedang berjalan. Akan bermula sebentar lagi (/cancel untuk batal)."
 TASK_CANCELLED = "❌ Tugasan dibatalkan."
 SESSION_EXPIRED = "❌ Sesi akaun tidak sah atau tamat. Sila /userlogout dan /userlogin semula."
 NOT_FOUND = "❌ Post {ref} tidak dijumpai atau akaun anda tiada akses."

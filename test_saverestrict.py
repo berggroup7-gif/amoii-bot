@@ -532,5 +532,146 @@ class TestLinkRouting(unittest.TestCase):
         self.assertEqual(links.apply_words("hi @ads there", ["@ads"], {}), "hi  there")
 
 
+class RichBot(FakeBot):
+    """send_message returns an editable/deletable status message."""
+    async def send_message(self, chat_id, text, **k):
+        self.calls.append(("send", chat_id, text))
+        m = FakeMsg(text)
+        m.chat_id = chat_id
+        return m
+
+
+class TestLimitsAndProtectedFallback(unittest.TestCase):
+    def setUp(self):
+        self.d = fake_db()
+        links.RUNNING.clear()
+        links._SLOTS = None
+        links.ACTIVE = 0
+        self._env = os.environ.get("SR_MAX_JOBS")
+        os.environ["SR_MAX_JOBS"] = "2"
+        login.set_client_factory(FakePyroClient)
+        self._orig_fetch = links.fetch_one
+
+    def tearDown(self):
+        links.fetch_one = self._orig_fetch
+        login.set_client_factory(None)
+        links._SLOTS = None
+        links.RUNNING.clear()
+        if self._env is None:
+            os.environ.pop("SR_MAX_JOBS", None)
+        else:
+            os.environ["SR_MAX_JOBS"] = self._env
+
+    def test_global_limit_and_per_user_limit(self):
+        stats = {"now": 0, "peak": 0}
+
+        async def slow_fetch(*a, **k):
+            stats["now"] += 1
+            stats["peak"] = max(stats["peak"], stats["now"])
+            await asyncio.sleep(0.05)
+            stats["now"] -= 1
+            return True
+        links.fetch_one = slow_fetch
+
+        async def main():
+            link = links.SRLink(chat="somechan", first=1, last=1, ref="t.me/somechan")
+            users = [101, 102, 103, 104]
+            res = await asyncio.gather(*[
+                links.process_range(RichBot(), u, u, link, "S") for u in users])
+            # a second job for a user that already has one is refused, not queued
+            t1 = asyncio.create_task(links.process_range(RichBot(), 201, 201, link, "S"))
+            await asyncio.sleep(0)
+            dup = await links.process_range(RichBot(), 201, 201, link, "S")
+            await t1
+            return res, dup
+        res, dup = run(main())
+        self.assertEqual(res, ["done"] * 4)
+        self.assertEqual(dup, "busy")
+        self.assertLessEqual(stats["peak"], 2)
+        self.assertEqual(links.ACTIVE, 0)
+        self.assertEqual(links.RUNNING, {})
+
+    def test_cancel_while_queued(self):
+        async def slow_fetch(*a, **k):
+            await asyncio.sleep(0.3)
+            return True
+        links.fetch_one = slow_fetch
+
+        async def main():
+            link = links.SRLink(chat="c", first=1, last=1, ref="t.me/c")
+            bots = [RichBot() for _ in range(3)]
+            a = asyncio.create_task(links.process_range(bots[0], 1, 1, link, "S"))
+            b = asyncio.create_task(links.process_range(bots[1], 2, 2, link, "S"))
+            await asyncio.sleep(0.05)
+            c = asyncio.create_task(links.process_range(bots[2], 3, 3, link, "S"))
+            await asyncio.sleep(0.05)
+            self.assertTrue(links.cancel(3))
+            await asyncio.gather(a, b, c)
+        run(main())
+        self.assertEqual(links.ACTIVE, 0)
+
+    def test_parse_text_range_and_two_links(self):
+        r = links.parse_text("https://t.me/c/123456/10-12")
+        self.assertEqual((r.chat, r.first, r.last), (-100123456, 10, 12))
+        r = links.parse_text("https://t.me/somechan/5 https://t.me/somechan/9")
+        self.assertEqual((r.chat, r.first, r.last), ("somechan", 5, 9))
+        r = links.parse_text("/batch https://t.me/c/123456/3 https://t.me/c/123456/8")
+        self.assertEqual((r.chat, r.first, r.last), (-100123456, 3, 8))
+
+    def test_fallback_protected_states(self):
+        link = links.SRLink(chat="somechan", first=1, last=1, ref="t.me/somechan")
+        srdb.set_db(None)
+        self.assertEqual(run(links.fallback_protected(RichBot(), OWNER, 1, link)), "unavailable")
+        self.d = fake_db()
+        self.assertEqual(run(links.fallback_protected(RichBot(), OWNER, 1, link)), "nosession")
+        run(self.d.set_session(OWNER, "SESSION"))
+        called = []
+
+        async def fake_fetch(*a, **k):
+            called.append(a[4:6])
+            return True
+        links.fetch_one = fake_fetch
+        self.assertEqual(run(links.fallback_protected(RichBot(), OWNER, 1, link)), "done")
+        self.assertEqual(len(called), 1)
+
+    def test_amoii_protected_without_session_says_userlogin(self):
+        replies = []
+
+        async def reply(t):
+            replies.append(t)
+        run(bot._protected_to_saverestrict(RichBot(), OWNER, 1, chat="somechan", first=1, last=3,
+                                           ref="t.me/somechan", reply=reply))
+        self.assertEqual(len(replies), 1)
+        self.assertIn("/userlogin", replies[0])
+        self.assertNotIn("tidak disokong", replies[0])
+
+    def test_amoii_protected_with_session_uses_saverestrict(self):
+        run(self.d.set_session(OWNER, "SESSION"))
+        seen = []
+
+        async def fake_fetch(context, acc, user_id, chat_id, link, mid, cancel_ev, status):
+            seen.append((link.chat, mid))
+            return True
+        links.fetch_one = fake_fetch
+        fbot = RichBot()
+        run(bot._protected_to_saverestrict(fbot, OWNER, 1, chat=-100123456, first=4, last=6,
+                                           ref="t.me/c/123456"))
+        self.assertEqual(seen, [(-100123456, 4), (-100123456, 5), (-100123456, 6)])
+        self.assertFalse(any("tidak disokong" in str(c) for c in fbot.calls))
+
+    def test_disk_full_is_reported_and_cleaned(self):
+        from extract import DiskFull
+        run(self.d.set_session(OWNER, "SESSION"))
+
+        async def full(*a, **k):
+            raise DiskFull("Ruang cakera tidak mencukupi untuk muat turun.")
+        links.fetch_one = full
+        fbot = RichBot()
+        link = links.SRLink(chat="c", first=1, last=2, ref="t.me/c")
+        self.assertEqual(run(links.process_range(fbot, OWNER, 1, link, "S")), "done")
+        self.assertTrue(any("Ruang cakera" in str(c) for c in fbot.calls))
+        self.assertEqual(links.RUNNING, {})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

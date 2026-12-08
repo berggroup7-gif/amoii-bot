@@ -3,13 +3,17 @@
 import { DurableObject } from "cloudflare:workers";
 import { isAllowed } from "./access.js";
 import { applyContainerState } from "./state.js";
+import { enqueue, peek, ack, pending, recordFailure, isExpired, prune, MAX_TRIES } from "./queue.js";
 
 const PORT = 8080;
 const IDLE_MS = 10 * 60 * 1000;          // stop after 10 min without updates / jobs
 const TICK_MS = 2 * 60 * 1000;           // supervisor alarm while running
 const MAX_BUSY_MS = 3 * 60 * 60 * 1000;  // hard cap for a single busy stretch
-const READY_TIMEOUT_MS = 120 * 1000;
-export const INSTANCE = { vcpu: 0.25, memoryMib: 1024, diskMb: 8000 };
+const READY_TIMEOUT_MS = 300 * 1000;       // cold starts have taken up to ~3 min
+const GATE_TIMEOUT_MS = 240 * 1000;        // how long to keep offering the saved Bot API session to the pre-start gate
+const RETRY_MS = 10 * 1000;                // drain retry delay after a failure
+// 2 GiB (was 1 GiB): large save-restrict / extract jobs ran the container out of memory (exit 137)
+export const INSTANCE = { vcpu: 0.25, memoryMib: 2048, diskMb: 8000 };
 
 function b64(obj) {
   return btoa(unescape(encodeURIComponent(JSON.stringify(obj))));
@@ -52,7 +56,13 @@ export class AmoiiContainer extends DurableObject {
     }
   }
 
-  async ensureRunning() {
+  // single flight: the alarm drain, a warm-path drain and selfcheck may all ask at once
+  ensureRunning() {
+    if (!this._ensure) this._ensure = this._ensureRunning().finally(() => { this._ensure = null; });
+    return this._ensure;
+  }
+
+  async _ensureRunning() {
     const c = this.ctx.container;
     if (!c) throw new Error("no container configured");
     let cold = false;
@@ -87,7 +97,7 @@ export class AmoiiContainer extends DurableObject {
       await this.ctx.storage.put("startedAt", Date.now());
       cold = true;
       // hand the saved Bot API session to the pre-start gate (before telegram-bot-api starts)
-      const gateDeadline = Date.now() + 60000;
+      const gateDeadline = Date.now() + GATE_TIMEOUT_MS;
       for (;;) {
         try {
           const r = await this.cfetch("/session", { method: "POST", headers: this.hdrs(), body: session });
@@ -148,14 +158,71 @@ export class AmoiiContainer extends DurableObject {
     return { ok: true, bytes: b64.length };
   }
 
-  async deliver(update) {
+  // Webhook entry: store the update durably and return at once (Telegram gets its 200 immediately);
+  // draining into the container happens in the background / alarm, however long a cold start takes.
+  async enqueue(update) {
     const access = await this.ctx.storage.get("access");
     if (!isAllowed(update, access)) return { status: "ignored" };
-    const cold = await this.ensureRunning();
-    const r = await this.cfetch("/update", { method: "POST", headers: this.hdrs(), body: JSON.stringify(update) });
-    if (!r.ok) throw new Error(`container /update ${r.status}`);
-    await this.syncState(); // persist access/batches/encrypted user session immediately
-    return { status: cold ? "delivered-cold" : "delivered" };
+    const r = await enqueue(this.ctx.storage, update);
+    if (r.status === "queued") {
+      await this.scheduleDrain(50);
+      if (this.ctx.container?.running) void this.drain().catch((e) => console.log("drain error", String(e)));
+    }
+    return { status: r.status };
+  }
+
+  async scheduleDrain(delayMs) {
+    const at = Date.now() + delayMs;
+    const a = await this.ctx.storage.getAlarm();
+    if (a === null || a > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  // single flight; resolves true when the queue is empty, false if it must be retried later
+  drain() {
+    if (!this._drain) this._drain = this._drainLoop().finally(() => { this._drain = null; });
+    return this._drain;
+  }
+
+  async _drainLoop() {
+    const storage = this.ctx.storage;
+    for (let n = 0; n < 1000; n++) {
+      const [entry] = await peek(storage, 1);
+      if (!entry) return true;
+      const [key, rec] = entry;
+      if (isExpired(rec)) {
+        console.log("dropping expired update", key);
+        await ack(storage, key);
+        continue;
+      }
+      try {
+        await this.ensureRunning();
+      } catch (e) {
+        console.log("drain: container not ready", String(e));
+        return false; // keep the update; the alarm retries
+      }
+      let status = 0;
+      try {
+        const r = await this.cfetch("/update", { method: "POST", headers: this.hdrs(), body: JSON.stringify(rec.update) });
+        status = r.status;
+        if (r.ok) {
+          await ack(storage, key);
+          await this.syncState(); // persist access/batches/encrypted user session
+          continue;
+        }
+      } catch (e) {
+        console.log("drain: container /update failed", String(e));
+        return false; // transport error (container restarting): retry, not the update's fault
+      }
+      const tries = await recordFailure(storage, key, rec);
+      console.log("drain: container /update returned", status, "try", tries);
+      if (tries >= MAX_TRIES) {
+        console.log("dropping poison update", key);
+        await ack(storage, key);
+        continue;
+      }
+      return false;
+    }
+    return false;
   }
 
   // Synthetic self-check: start the container and report health (no Telegram messages).
@@ -186,8 +253,9 @@ export class AmoiiContainer extends DurableObject {
     if (running && (await this.ready())) {
       try { busy = await (await this.cfetch("/busy")).json(); } catch { /* ignore */ }
     }
+    const queued = (await this.ctx.storage.list({ prefix: "q:" })).size;
     return {
-      running, busy, hasSession: !!(await this.ctx.storage.get("session")),
+      running, busy, queued, hasSession: !!(await this.ctx.storage.get("session")),
       sessionSavedAt: await this.ctx.storage.get("sessionSavedAt"),
       startedAt: await this.ctx.storage.get("startedAt"),
       lastActivity: await this.ctx.storage.get("lastActivity"),
@@ -195,6 +263,15 @@ export class AmoiiContainer extends DurableObject {
   }
 
   async alarm() {
+    if (await pending(this.ctx.storage)) {
+      let ok = false;
+      try { ok = await this.drain(); } catch (e) { console.log("drain error", String(e)); }
+      if (!ok) {
+        await this.ctx.storage.setAlarm(Date.now() + RETRY_MS);
+        return;
+      }
+    }
+    await prune(this.ctx.storage).catch(() => {});
     const c = this.ctx.container;
     if (!c || !c.running) {
       await this.ctx.storage.delete("busySince");
@@ -255,10 +332,11 @@ export default {
       let update;
       try { update = await request.json(); } catch { return new Response("bad json", { status: 400 }); }
       try {
-        return Response.json({ ok: true, ...(await stub.deliver(update)) });
+        // durable enqueue only: the container (possibly cold) is fed from the queue afterwards
+        return Response.json({ ok: true, ...(await stub.enqueue(update)) });
       } catch (e) {
-        console.log("deliver failed", String(e));
-        return new Response("retry later", { status: 503 }); // Telegram retries the update
+        console.log("enqueue failed", String(e));
+        return new Response("retry later", { status: 503 }); // Telegram retries; duplicates are ignored by update_id
       }
     }
     const internal = eqConst(request.headers.get("X-Amoii-Internal") || "", env.INTERNAL_SECRET || "");

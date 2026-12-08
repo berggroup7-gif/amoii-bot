@@ -9,14 +9,16 @@ import re
 import shutil
 import tempfile
 import time
+import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from telegram import InputFile
 from telegram.error import RetryAfter, TelegramError, TimedOut
 
-from extract import max_upload_bytes
+import tlink
+from extract import DiskFull, ensure_disk_space, max_upload_bytes
+from upload import input_file
 from . import config, strings
 from .db import get_db
 from .login import make_client
@@ -32,8 +34,10 @@ _LINK_RE = re.compile(
     r"(?:/\d+)?/(?P<from>\d+)(?:\s*-\s*(?P<to>\d+))?",
 )
 
-# user_id -> asyncio.Event (set = cancel requested)
+# user_id -> asyncio.Event (set = cancel requested). One job per user (also while it waits for a slot).
 RUNNING: dict[int, asyncio.Event] = {}
+_SLOTS: Optional[asyncio.Semaphore] = None  # global limit on concurrent jobs (SR_MAX_JOBS, default 2)
+ACTIVE = 0
 _bulk_sender: Optional[Callable[..., Awaitable[dict]]] = None
 
 
@@ -69,6 +73,19 @@ def parse(text: str) -> Optional[SRLink]:
         chat = m.group("uname")
         ref = f"t.me/{chat}"
     return SRLink(chat=chat, first=first, last=last, ref=ref)
+
+
+def parse_text(text: str) -> Optional[SRLink]:
+    """Link, range (a-b), two links, or "/batch l1 l2" -> SRLink (reuses Amoii's batch parser)."""
+    try:
+        rng = tlink.parse_batch(text)
+    except tlink.LinkError:
+        rng = None
+    if rng is not None:
+        if rng.is_private:
+            return SRLink(chat=rng.chat_id, first=rng.start, last=rng.end, ref=f"t.me/c/{rng.internal_id}")
+        return SRLink(chat=rng.username, first=rng.start, last=rng.end, ref=f"t.me/{rng.username}")
+    return parse(text)
 
 
 def is_running(user_id: int) -> bool:
@@ -176,26 +193,22 @@ async def _thumb_path(context, acc, user_id: int, msg, kind: str, work: Path) ->
 
 async def _send_file(context, chat_id: int, kind: str, path: Path, caption: str, thumb: Optional[Path], msg):
     async def _do():
-        th = open(thumb, "rb") if thumb else None
-        try:
-            with open(path, "rb") as fh:
-                doc = InputFile(fh, filename=path.name)
-                tkw = {"thumbnail": InputFile(th, filename="thumb.jpg")} if th else {}
-                common = dict(chat_id=chat_id, caption=caption or None, read_timeout=600, write_timeout=600)
-                if kind == "photo":
-                    return await context.bot.send_photo(photo=doc, **common)
-                if kind == "video":
-                    v = msg.video
-                    return await context.bot.send_video(video=doc, duration=getattr(v, "duration", None),
-                                                        width=getattr(v, "width", None),
-                                                        height=getattr(v, "height", None),
-                                                        supports_streaming=True, **tkw, **common)
-                if kind == "audio":
-                    return await context.bot.send_audio(audio=doc, **tkw, **common)
-                return await context.bot.send_document(document=doc, **tkw, **common)
-        finally:
-            if th:
-                th.close()
+        # stream from disk: never read the whole file into memory (see upload.py)
+        with contextlib.ExitStack() as stack:
+            doc = input_file(stack, path)
+            tkw = {"thumbnail": input_file(stack, thumb, "thumb.jpg")} if thumb else {}
+            common = dict(chat_id=chat_id, caption=caption or None, read_timeout=600, write_timeout=600)
+            if kind == "photo":
+                return await context.bot.send_photo(photo=doc, **common)
+            if kind == "video":
+                v = msg.video
+                return await context.bot.send_video(video=doc, duration=getattr(v, "duration", None),
+                                                    width=getattr(v, "width", None),
+                                                    height=getattr(v, "height", None),
+                                                    supports_streaming=True, **tkw, **common)
+            if kind == "audio":
+                return await context.bot.send_audio(audio=doc, **tkw, **common)
+            return await context.bot.send_document(document=doc, **tkw, **common)
     return await _retry(_do)
 
 
@@ -227,6 +240,8 @@ async def fetch_one(context, acc, user_id: int, chat_id: int, link: SRLink, msg_
     if size and size > MAX_DOWNLOAD_BYTES:
         await context.bot.send_message(chat_id, strings.TOO_LARGE)
         return False
+    if size:
+        ensure_disk_space(Path(tempfile.gettempdir()), size, "muat turun")  # raises DiskFull
     work = Path(tempfile.mkdtemp(prefix=TMP_PREFIX))
     try:
         last = {"t": 0.0}
@@ -273,51 +288,88 @@ async def fetch_one(context, acc, user_id: int, chat_id: int, link: SRLink, msg_
         shutil.rmtree(work, ignore_errors=True)
 
 
-async def try_handle_link(update, context) -> bool:
-    """Handle a t.me link with the user's own session. Returns False (Amoii's path continues) when
-    there is no link, the DB is unavailable, or the user has no Save Restricted session."""
-    msg, user, chat = update.message, update.effective_user, update.effective_chat
-    if not msg or not user or not msg.text or getattr(chat, "type", None) != "private":
-        return False
-    link = parse(msg.text)
-    if link is None:
-        return False
-    db = get_db()
-    if db is None:
-        return False
-    session = await db.get_session(user.id)
-    if not session:
-        return False
-    if is_running(user.id):
-        await msg.reply_text(strings.TASK_BUSY)
-        return True
+def _slots() -> asyncio.Semaphore:
+    global _SLOTS
+    if _SLOTS is None:
+        _SLOTS = asyncio.Semaphore(config.max_jobs())
+    return _SLOTS
+
+
+async def _acquire_slot(cancel_ev: asyncio.Event, status) -> bool:
+    """Wait for a global job slot. False if cancelled while waiting."""
+    global ACTIVE
+    sem = _slots()
+    told = False
+    while True:
+        if cancel_ev.is_set():
+            return False
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=2)
+            ACTIVE += 1
+            return True
+        except asyncio.TimeoutError:
+            if not told and status is not None:
+                told = True
+                with contextlib.suppress(TelegramError):
+                    await status.edit_text(strings.QUEUED.format(n=ACTIVE))
+
+
+def _release_slot() -> None:
+    global ACTIVE
+    ACTIVE = max(0, ACTIVE - 1)
+    _slots().release()
+
+
+async def process_range(bot, user_id: int, chat_id: int, link: SRLink, session: str, reply=None) -> str:
+    """Fetch link.first..link.last through the user's session and send them to chat_id via the bot.
+    Returns "busy" if this user already has a job, else "done"."""
+    if user_id in RUNNING:  # check + set without an await in between: one job per user
+        return "busy"
     cancel_ev = asyncio.Event()
-    RUNNING[user.id] = cancel_ev
-    status = await msg.reply_text("⏳ Mengambil post melalui akaun anda…")
-    acc = make_client(f"sr_{user.id}", session_string=session)
+    RUNNING[user_id] = cancel_ev
+    context = types.SimpleNamespace(bot=bot)
+
+    async def say(text: str):
+        return await (reply(text) if reply is not None else bot.send_message(chat_id, text))
+
+    acc = None
+    status = None
+    got_slot = False
     ok = fail = 0
     try:
+        status = await say("⏳ Mengambil post melalui akaun anda…")
+        if not await _acquire_slot(cancel_ev, status):
+            with contextlib.suppress(TelegramError):
+                await status.edit_text(strings.TASK_CANCELLED)
+            return "done"
+        got_slot = True
+        acc = make_client(f"sr_{user_id}", session_string=session)
         try:
             await acc.connect()
         except Exception as exc:  # noqa: BLE001
             logger.info("Save Restricted: sambung akaun gagal (%s)", type(exc).__name__)
-            await status.edit_text(strings.SESSION_EXPIRED)
-            return True
+            with contextlib.suppress(TelegramError):
+                await status.edit_text(strings.SESSION_EXPIRED)
+            return "done"
         for mid in range(link.first, link.last + 1):
             if cancel_ev.is_set():
                 break
             try:
-                if await fetch_one(context, acc, user.id, chat.id, link, mid, cancel_ev, status):
+                if await fetch_one(context, acc, user_id, chat_id, link, mid, cancel_ev, status):
                     ok += 1
                 else:
                     fail += 1
                     if link.first == link.last and not cancel_ev.is_set():
-                        await msg.reply_text(strings.NOT_FOUND.format(ref=f"{link.ref}/{mid}"))
+                        await say(strings.NOT_FOUND.format(ref=f"{link.ref}/{mid}"))
+            except DiskFull as exc:
+                fail += 1
+                with contextlib.suppress(TelegramError):
+                    await say(f"⚠️ {exc}")
             except Exception as exc:  # noqa: BLE001
                 fail += 1
                 from pyrogram import errors as perr
                 if isinstance(exc, (perr.AuthKeyUnregistered, perr.SessionRevoked, perr.UserDeactivated)):
-                    await msg.reply_text(strings.SESSION_EXPIRED)
+                    await say(strings.SESSION_EXPIRED)
                     break
                 if isinstance(exc, perr.FloodWait):
                     await asyncio.sleep(int(getattr(exc, "value", 5) or 5) + 1)
@@ -327,7 +379,7 @@ async def try_handle_link(update, context) -> bool:
                 if config.error_message():
                     text += f"\n{type(exc).__name__}: {exc}"
                 with contextlib.suppress(TelegramError):
-                    await msg.reply_text(text)
+                    await say(text)
             await asyncio.sleep(1 if link.first != link.last else 0)
         with contextlib.suppress(TelegramError):
             if cancel_ev.is_set():
@@ -336,8 +388,46 @@ async def try_handle_link(update, context) -> bool:
                 await status.edit_text(strings.DONE_RANGE.format(ok=ok, fail=fail))
             else:
                 await status.delete()
-        return True
+        return "done"
     finally:
-        RUNNING.pop(user.id, None)
-        with contextlib.suppress(Exception):
-            await acc.disconnect()
+        RUNNING.pop(user_id, None)
+        if got_slot:
+            _release_slot()
+        if acc is not None:
+            with contextlib.suppress(Exception):
+                await acc.disconnect()
+
+
+async def fallback_protected(bot, user_id: int, chat_id: int, link: SRLink, reply=None) -> str:
+    """Amoii hit protected content: use the user's Save Restricted session if there is one.
+    Returns "done", "busy", "nosession" (user must /userlogin) or "unavailable" (no database)."""
+    db = get_db()
+    if db is None:
+        return "unavailable"
+    session = await db.get_session(user_id)
+    logger.info("Save Restricted: protected-content fallback user=%s session=%s", user_id, "yes" if session else "no")
+    if not session:
+        return "nosession"
+    return await process_range(bot, user_id, chat_id, link, session, reply)
+
+
+async def try_handle_link(update, context) -> bool:
+    """Handle a t.me link with the user's own session. Returns False (Amoii's path continues) when
+    there is no link, the DB is unavailable, or the user has no Save Restricted session."""
+    msg, user, chat = update.message, update.effective_user, update.effective_chat
+    if not msg or not user or not msg.text or getattr(chat, "type", None) != "private":
+        return False
+    link = parse_text(msg.text)
+    if link is None:
+        return False
+    db = get_db()
+    if db is None:
+        logger.info("Save Restricted: link from user=%s but DB unavailable", user.id)
+        return False
+    session = await db.get_session(user.id)
+    logger.info("Save Restricted: link from user=%s session=%s", user.id, "yes" if session else "no")
+    if not session:
+        return False
+    if await process_range(context.bot, user.id, chat.id, link, session, msg.reply_text) == "busy":
+        await msg.reply_text(strings.TASK_BUSY)
+    return True

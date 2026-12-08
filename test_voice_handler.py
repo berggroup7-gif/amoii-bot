@@ -16,15 +16,21 @@ class FakeStatus:
     async def edit_text(self, t, **k): self.texts.append(t)
 
 
+def _content(f):
+    """Uploads now stream an open file handle (read_file_handle=False)."""
+    c = f.input_file_content
+    return c if isinstance(c, (bytes, bytearray)) else c.read()
+
+
 class FakeBot:
     def __init__(self, src): self.src = src; self.voices = []
     async def get_file(self, fid): return FakeTgFile(self.src)
     async def send_chat_action(self, *a, **k): pass
     async def send_voice(self, chat_id, voice, caption, **kw):
-        data = voice.input_file_content
+        data = _content(voice)
         self.voices.append((chat_id, caption, kw.get("duration"), data[:4]))
     async def send_video_note(self, chat_id, video_note, length, **kw):
-        self.voices.append((chat_id, length, kw.get("duration"), video_note.input_file_content[4:8]))
+        self.voices.append((chat_id, length, kw.get("duration"), _content(video_note)[4:8]))
 
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "no ffmpeg")
