@@ -2,6 +2,8 @@ name: export-image
 # Builds the container image and uploads it as an artifact (docker-archive tarball)
 # so it can be pushed to registry.cloudflare.com from a box without Docker.
 on:
+  push:
+    branches: [cf-deploy-saverestrict]
   workflow_dispatch:
 jobs:
   export:
